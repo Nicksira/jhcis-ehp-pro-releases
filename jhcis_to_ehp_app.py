@@ -67,7 +67,7 @@ LINE_QR_SRC = _load_qr_data_uri()
 app = Flask(__name__)
 
 # ================= ตั้งค่า License Server & ไฟล์ระบบ =================
-APP_VERSION = "2.16.0"
+APP_VERSION = "2.17.0"
 APP_NAME = "JHCIS -> EHP Cloud Pro"
 LICENSE_SERVER_URL = os.environ.get(
     "EHP_LICENSE_SERVER",
@@ -210,39 +210,90 @@ def calc_binding_hash(machine_id: str, hcode: str) -> str:
     return hashlib.sha256(msg.encode("utf-8")).hexdigest()
 
 
+def calc_step5_hash(machine_id: str, hcode: str, step5_enabled: bool, annual_expires_at: str = "") -> str:
+    flag = "1" if step5_enabled else "0"
+    exp = (annual_expires_at or "").strip()[:10]
+    msg = f"STEP5|{machine_id.strip().upper()}|{(hcode or '').strip()}|{flag}|{exp}|{OFFLINE_SECRET_KEY}"
+    return hashlib.sha256(msg.encode("utf-8")).hexdigest()
+
+
+def _is_annual_date_active(expires_at: str) -> bool:
+    exp = (expires_at or "").strip()[:10]
+    if not exp:
+        return True
+    try:
+        return date.today() <= datetime.strptime(exp, "%Y-%m-%d").date()
+    except ValueError:
+        return False
+
+
+def _extract_step5_from_server(res: dict) -> tuple:
+    """อ่านสิทธิ์ฟังก์ชันส่วนที่ 5 (แพ็กเกจรายปี) จากคำตอบของ License Server"""
+    if not isinstance(res, dict):
+        return False, "", "standard"
+    features = res.get("features") if isinstance(res.get("features"), dict) else {}
+    raw_flag = (
+        res.get("step5_enabled")
+        if "step5_enabled" in res else
+        features.get("step5", res.get("annual_active", res.get("is_annual", False)))
+    )
+    if isinstance(raw_flag, str):
+        flag = raw_flag.strip().lower() in ("1", "true", "yes", "y", "on", "active")
+    else:
+        flag = bool(raw_flag)
+    exp = str(res.get("annual_expires_at") or res.get("step5_expires_at") or "").strip()[:10]
+    plan = str(res.get("plan") or ("annual" if flag else "standard")).strip().lower()
+    if flag and exp and not _is_annual_date_active(exp):
+        flag = False
+    return flag, exp, plan
+
+
 def verify_offline_key(license_key: str, machine_id: str, hcode: str):
+    """
+    รองรับ Offline Key ทั้ง 2 แบบ:
+    - มาตรฐาน (4 ส่วน): EHP-<HCODE>-<YYYYMMDD|PERM>-<SIG16>
+    - รายปีเปิดส่วนที่ 5 (5 ส่วน): EHP-<HCODE>-<YYYYMMDD|PERM>-PRO-<SIG16>
+    คืนค่า (ok, message, step5_enabled, annual_expires_at)
+    """
     parts = (license_key or "").strip().upper().split("-")
     if len(parts) < 4 or parts[0] != "EHP":
-        return False, "รูปแบบ License Key ไม่ถูกต้อง"
+        return False, "รูปแบบ License Key ไม่ถูกต้อง", False, ""
 
     key_hcode = parts[1].strip()
     exp_token = parts[2].strip()
-    key_sig = parts[3].strip()
+    has_pro_tier = (len(parts) >= 5 and parts[3].strip() in ("PRO", "ANNUAL"))
+    tier_token = parts[3].strip() if has_pro_tier else ""
+    key_sig = parts[4].strip() if has_pro_tier else parts[3].strip()
     clean_hcode = (hcode or "").strip()
 
     if not clean_hcode:
-        return False, "กรุณาระบุรหัสหน่วยบริการ (hcode) ก่อนยืนยันคีย์"
+        return False, "กรุณาระบุรหัสหน่วยบริการ (hcode) ก่อนยืนยันคีย์", False, ""
     if key_hcode != clean_hcode:
-        return False, f"License Key นี้ผูกกับรหัสหน่วยบริการ {key_hcode} ไม่ตรงกับ {clean_hcode}"
+        return False, f"License Key นี้ผูกกับรหัสหน่วยบริการ {key_hcode} ไม่ตรงกับ {clean_hcode}", False, ""
 
     expires_at = ""
     if exp_token != "PERM":
         if len(exp_token) != 8 or not exp_token.isdigit():
-            return False, "รูปแบบวันหมดอายุใน License Key ไม่ถูกต้อง"
+            return False, "รูปแบบวันหมดอายุใน License Key ไม่ถูกต้อง", False, ""
         expires_at = f"{exp_token[:4]}-{exp_token[4:6]}-{exp_token[6:8]}"
         try:
             exp_date = datetime.strptime(expires_at, "%Y-%m-%d").date()
             if date.today() > exp_date:
-                return False, f"License Key หมดอายุเมื่อวันที่ {expires_at}"
+                return False, f"License Key หมดอายุเมื่อวันที่ {expires_at}", False, expires_at
         except ValueError:
-            return False, "วันหมดอายุใน License Key ไม่ถูกต้อง"
+            return False, "วันหมดอายุใน License Key ไม่ถูกต้อง", False, ""
 
-    payload = f"{machine_id.strip().upper()}|{clean_hcode}|{expires_at}"
+    payload = (
+        f"{machine_id.strip().upper()}|{clean_hcode}|{expires_at}|{tier_token}"
+        if has_pro_tier else
+        f"{machine_id.strip().upper()}|{clean_hcode}|{expires_at}"
+    )
     expected_sig = hmac.new(OFFLINE_SECRET_KEY.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()[:16].upper()
     if not hmac.compare_digest(key_sig, expected_sig):
-        return False, "License Key ไม่ถูกต้องหรือไม่ตรงกับรหัสเครื่องนี้"
+        return False, "License Key ไม่ถูกต้องหรือไม่ตรงกับรหัสเครื่องนี้", False, ""
 
-    return True, f"ยืนยัน License Key สำเร็จ (ผูกเครื่อง + hcode {clean_hcode})"
+    tier_label = " + รายปี (เปิดส่วนที่ 5)" if has_pro_tier else ""
+    return True, f"ยืนยัน License Key สำเร็จ (ผูกเครื่อง + hcode {clean_hcode}{tier_label})", has_pro_tier, (expires_at if has_pro_tier else "")
 
 
 def load_license_cache() -> dict:
@@ -277,6 +328,17 @@ def http_post_json(url: str, payload: dict, timeout: int = 6) -> dict:
         return json.loads(resp.read().decode("utf-8"))
 
 
+def _read_verified_cached_step5(cache: dict, mid: str, clean_hcode: str) -> tuple:
+    raw_flag = bool(cache.get("step5_enabled", False))
+    exp = str(cache.get("annual_expires_at") or "").strip()[:10]
+    expected_s5 = calc_step5_hash(mid, clean_hcode, raw_flag, exp)
+    if cache.get("step5_hash") != expected_s5:
+        return False, ""
+    if raw_flag and exp and not _is_annual_date_active(exp):
+        return False, exp
+    return raw_flag, exp
+
+
 def check_license_state(hcode: str, force_online: bool = False) -> dict:
     mid = get_machine_id()
     cache = load_license_cache()
@@ -293,41 +355,116 @@ def check_license_state(hcode: str, force_online: bool = False) -> dict:
     )
 
     if valid_cache and cache.get("mode") == "offline" and cache.get("license_key"):
-        ok, msg = verify_offline_key(cache["license_key"], mid, clean_hcode)
+        ok, msg, key_s5, key_exp = verify_offline_key(cache["license_key"], mid, clean_hcode)
         if ok:
-            return {"allowed": True, "mode": "offline", "machine_id": mid, "hcode": clean_hcode, "message": msg}
+            s5_enabled, s5_exp = key_s5, key_exp
+            if not s5_enabled:
+                cached_s5, cached_exp = _read_verified_cached_step5(cache, mid, clean_hcode)
+                s5_enabled, s5_exp = cached_s5, cached_exp
+                # หากเปิดเน็ตและกดรีเฟรช/ครบกำหนด 15 นาที ให้ดึงสถานะเปิดส่วนที่ 5 จากหน้า Admin ออนไลน์มาอัปเดตได้ด้วย
+                need_sync = force_online
+                if not need_sync and LICENSE_SERVER_URL:
+                    try:
+                        last_dt = datetime.fromisoformat(cache.get("last_verified") or "2000-01-01T00:00:00")
+                        if (datetime.utcnow() - last_dt).total_seconds() >= 900:
+                            need_sync = True
+                    except Exception:
+                        need_sync = True
+                if need_sync and LICENSE_SERVER_URL:
+                    try:
+                        res = http_post_json(f"{LICENSE_SERVER_URL}/api/verify", {"machine_id": mid, "hcode": clean_hcode})
+                        srv_s5, srv_exp, _ = _extract_step5_from_server(res)
+                        s5_enabled, s5_exp = srv_s5, srv_exp
+                        updated_cache = dict(cache)
+                        updated_cache.update({
+                            "step5_enabled": s5_enabled,
+                            "annual_expires_at": s5_exp,
+                            "step5_hash": calc_step5_hash(mid, clean_hcode, s5_enabled, s5_exp),
+                            "last_verified": datetime.utcnow().isoformat()
+                        })
+                        save_license_cache(updated_cache)
+                    except Exception:
+                        pass
+            return {
+                "allowed": True,
+                "mode": "offline",
+                "machine_id": mid,
+                "hcode": clean_hcode,
+                "step5_enabled": bool(s5_enabled),
+                "annual_expires_at": s5_exp,
+                "plan": "annual" if s5_enabled else "standard",
+                "message": msg
+            }
 
     if LICENSE_SERVER_URL and clean_hcode:
         if not force_online and valid_cache and cache.get("mode") == "online" and cache.get("last_verified"):
             try:
                 last_dt = datetime.fromisoformat(cache["last_verified"])
-                if (datetime.utcnow() - last_dt).total_seconds() < 3600:
-                    return {"allowed": True, "mode": "online", "machine_id": mid, "hcode": clean_hcode, "message": "ยืนยันสิทธิ์ออนไลน์แล้ว"}
+                # รีเช็กสิทธิ์ออนไลน์อัตโนมัติทุก 15 นาที (หรือทันทีเมื่อผู้ใช้กดปุ่มตรวจสอบสิทธิ์)
+                if (datetime.utcnow() - last_dt).total_seconds() < 900:
+                    s5_enabled, s5_exp = _read_verified_cached_step5(cache, mid, clean_hcode)
+                    return {
+                        "allowed": True,
+                        "mode": "online",
+                        "machine_id": mid,
+                        "hcode": clean_hcode,
+                        "step5_enabled": bool(s5_enabled),
+                        "annual_expires_at": s5_exp,
+                        "plan": "annual" if s5_enabled else "standard",
+                        "message": "ยืนยันสิทธิ์ออนไลน์แล้ว"
+                    }
             except Exception:
                 pass
 
         try:
             res = http_post_json(f"{LICENSE_SERVER_URL}/api/verify", {"machine_id": mid, "hcode": clean_hcode})
+            s5_enabled, s5_exp, plan = _extract_step5_from_server(res)
             if res.get("allowed"):
                 save_license_cache({
                     "mode": "online",
                     "machine_id": mid,
                     "hcode": clean_hcode,
                     "bind_hash": expected_bind,
+                    "step5_enabled": bool(s5_enabled),
+                    "annual_expires_at": s5_exp,
+                    "step5_hash": calc_step5_hash(mid, clean_hcode, bool(s5_enabled), s5_exp),
+                    "plan": plan,
                     "last_verified": datetime.utcnow().isoformat()
                 })
-                return {"allowed": True, "mode": "online", "machine_id": mid, "hcode": clean_hcode, "message": res.get("message", "อนุมัติการใช้งานแล้ว")}
-            return {"allowed": False, "status": res.get("status", "pending"), "machine_id": mid, "hcode": clean_hcode, "message": res.get("message", "ยังไม่ได้รับการอนุมัติ")}
+                return {
+                    "allowed": True,
+                    "mode": "online",
+                    "machine_id": mid,
+                    "hcode": clean_hcode,
+                    "step5_enabled": bool(s5_enabled),
+                    "annual_expires_at": s5_exp,
+                    "plan": plan,
+                    "message": res.get("message", "อนุมัติการใช้งานแล้ว")
+                }
+            return {
+                "allowed": False,
+                "status": res.get("status", "pending"),
+                "machine_id": mid,
+                "hcode": clean_hcode,
+                "step5_enabled": False,
+                "annual_expires_at": "",
+                "plan": "standard",
+                "message": res.get("message", "ยังไม่ได้รับการอนุมัติ")
+            }
         except (urllib.error.URLError, TimeoutError, Exception):
             if valid_cache and cache.get("mode") == "online" and cache.get("last_verified"):
                 try:
                     last_dt = datetime.fromisoformat(cache["last_verified"])
                     if datetime.utcnow() - last_dt <= timedelta(days=GRACE_DAYS):
+                        s5_enabled, s5_exp = _read_verified_cached_step5(cache, mid, clean_hcode)
                         return {
                             "allowed": True,
                             "mode": "online_grace",
                             "machine_id": mid,
                             "hcode": clean_hcode,
+                            "step5_enabled": bool(s5_enabled),
+                            "annual_expires_at": s5_exp,
+                            "plan": "annual" if s5_enabled else "standard",
                             "message": f"ใช้งานโหมดออฟไลน์ชั่วคราว (ยืนยันล่าสุดเมื่อ {cache['last_verified'][:10]})"
                         }
                 except Exception:
@@ -338,6 +475,9 @@ def check_license_state(hcode: str, force_online: bool = False) -> dict:
         "status": "locked",
         "machine_id": mid,
         "hcode": clean_hcode,
+        "step5_enabled": False,
+        "annual_expires_at": "",
+        "plan": "standard",
         "server_enabled": bool(LICENSE_SERVER_URL),
         "message": "กรุณากรอก License Key หรือส่งคำขออนุมัติสำหรับเครื่องและหน่วยบริการนี้"
     }
@@ -4480,12 +4620,39 @@ HTML_TEMPLATE = r"""
       </div>
     </div>
 
-    <!-- Step 5: FDH Rejection & Error Inspector + 1-Click Auto-Repair -->
-    <div class="ios-card p-4 space-y-3">
+    <!-- Step 5: FDH Rejection & Error Inspector + 1-Click Auto-Repair (Annual Pro Locked) -->
+    <div id="step5Card" class="ios-card p-4 space-y-3 relative overflow-hidden">
+      <!-- Annual Pro Lock Overlay for Step 5 -->
+      <div id="step5LockOverlay" class="absolute inset-0 z-20 bg-white/85 backdrop-blur-md flex items-center justify-center p-4">
+        <div class="max-w-xl w-full bg-white border border-amber-200 rounded-3xl shadow-xl p-5 flex flex-col sm:flex-row items-center gap-4">
+          {% if line_qr_src %}<img src="{{ line_qr_src }}" alt="QR LINE สมัครแพ็กเกจรายปี" class="w-28 h-28 object-contain bg-slate-50 p-1.5 rounded-2xl border shrink-0" />{% endif %}
+          <div class="space-y-2 text-center sm:text-left flex-1">
+            <div class="flex flex-wrap items-center justify-center sm:justify-start gap-1.5">
+              <span class="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 text-amber-800">🔒 แพ็กเกจรายปี (Annual Pro)</span>
+              <span id="step5LockExpiryNote" class="text-[11px] text-rose-600 font-medium hidden"></span>
+            </div>
+            <h3 class="text-sm font-bold text-slate-900">ฟังก์ชันส่วนที่ 5 สงวนสิทธิ์เฉพาะหน่วยบริการที่สมัครแพ็กเกจรายปี</h3>
+            <p class="text-xs text-slate-600 leading-relaxed">
+              ปลดล็อกการยิง API เช็กผลเคลมจริงจาก <b>fdh.moph.go.th</b> ครบทุกเคส แยกรหัส Error ที่แก้ได้อัตโนมัติ ซ่อมเคสตีกลับในคลิกเดียว และส่งออก Excel
+              <br/>เมื่อชำระรายปีแล้ว ผู้ดูแลระบบจะกดเปิดสิทธิ์ให้จากหน้า Admin อัตโนมัติ
+            </p>
+            <div class="flex flex-wrap items-center justify-center sm:justify-start gap-2 pt-1">
+              <button onclick="refreshStep5Entitlement()" id="btnRecheckStep5" class="px-3.5 py-1.5 bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold rounded-xl shadow-sm">
+                ตรวจสอบสิทธิ์รายปีอีกครั้ง
+              </button>
+              <button onclick="copyAnnualRequestInfo()" class="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold rounded-xl shadow-sm">
+                คัดลอกข้อมูลสมัครรายปีส่ง LINE
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div>
           <div class="flex flex-wrap items-center gap-2">
             <h2 class="font-semibold text-sm text-slate-900">5. ศูนย์เช็กผลเคลมจริงจาก FDH API &amp; ซ่อมเคสตีกลับอัตโนมัติ</h2>
+            <span id="step5PlanBadge" class="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-amber-100 text-amber-800">🔒 เฉพาะแพ็กเกจรายปี</span>
             <span id="fdhErrSummaryBadge" class="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-slate-100 text-slate-600">ยังไม่ได้เช็กผลเคลม</span>
           </div>
           <p class="text-xs text-slate-500">ยิง API ดึงผลเคลมจริงและรหัส Error จากเว็บ <b>fdh.moph.go.th</b> ทีเดียวครบทุกเคส (ไม่ต้องก๊อป Log ไม่ต้องกดดูทีละคน) แยกชัดเจนว่าคนไหน <b>โปรแกรมซ่อมให้ได้ทันที</b> และคนไหน <b>ต้องแก้ต้นทาง/กองทุน</b></p>
@@ -4654,6 +4821,69 @@ HTML_TEMPLATE = r"""
       await navigator.clipboard.writeText(txt);
       alert('คัดลอกข้อความส่ง LINE แล้ว:\n\n' + txt);
     }
+    let currentStep5Enabled = false, currentAnnualExpires = '';
+
+    function applyStep5LockUI(enabled, expiresAt = '') {
+      currentStep5Enabled = Boolean(enabled);
+      currentAnnualExpires = expiresAt || '';
+      const overlay = document.getElementById('step5LockOverlay');
+      const badge = document.getElementById('step5PlanBadge');
+      const expNote = document.getElementById('step5LockExpiryNote');
+      const lockBtns = ['btnOpenFdh', 'btnScanFdhPortal', 'btnScanFdhErrors', 'btnRepairScannedErrors', 'btnExportFdhErrors'];
+
+      if (currentStep5Enabled) {
+        if (overlay) overlay.classList.add('hidden');
+        if (badge) {
+          badge.className = 'px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-100 text-emerald-800';
+          badge.textContent = currentAnnualExpires
+            ? `✓ แพ็กเกจรายปี (ถึง ${formatThaiDate(currentAnnualExpires)})`
+            : '✓ แพ็กเกจรายปี (เปิดใช้งานแล้ว)';
+        }
+        lockBtns.forEach(id => { const el = document.getElementById(id); if (el) el.disabled = false; });
+      } else {
+        if (overlay) overlay.classList.remove('hidden');
+        if (badge) {
+          badge.className = 'px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-amber-100 text-amber-800';
+          badge.textContent = '🔒 เฉพาะแพ็กเกจรายปี';
+        }
+        if (expNote) {
+          if (currentAnnualExpires) {
+            expNote.textContent = `สิทธิ์รายปีหมดอายุเมื่อ ${formatThaiDate(currentAnnualExpires)}`;
+            expNote.classList.remove('hidden');
+          } else {
+            expNote.classList.add('hidden');
+          }
+        }
+        lockBtns.forEach(id => { const el = document.getElementById(id); if (el) el.disabled = true; });
+      }
+    }
+
+    async function refreshStep5Entitlement() {
+      const btn = document.getElementById('btnRecheckStep5');
+      if (btn) { btn.disabled = true; btn.textContent = 'กำลังตรวจสอบ...'; }
+      try {
+        const data = await refreshLicenseCheck(true);
+        if (data && data.step5_enabled) {
+          alert('ปลดล็อกฟังก์ชันส่วนที่ 5 (แพ็กเกจรายปี) เรียบร้อยแล้ว!');
+        } else {
+          alert('ยังไม่พบสิทธิ์แพ็กเกจรายปีสำหรับเครื่องนี้ — กรุณาแจ้งผู้ดูแลระบบให้เปิดสิทธิ์ส่วนที่ 5 ในหน้า Admin แล้วกดตรวจสอบอีกครั้ง');
+        }
+      } finally {
+        if (btn) { btn.disabled = false; btn.textContent = 'ตรวจสอบสิทธิ์รายปีอีกครั้ง'; }
+      }
+    }
+
+    async function copyAnnualRequestInfo() {
+      const hcode = getCurrentHcode() || '-';
+      const txt = `ขอเปิดใช้งานฟังก์ชันส่วนที่ 5 (แพ็กเกจรายปี) โปรแกรม JHCIS → EHP Pro
+รหัสหน่วยบริการ (hcode): ${hcode}
+Machine ID: ${currentMachineId || '-'}`;
+      await navigator.clipboard.writeText(txt);
+      alert('คัดลอกข้อมูลสมัครแพ็กเกจรายปีส่ง LINE แล้ว:
+
+' + txt);
+    }
+
     async function refreshLicenseCheck(forceOnline = true) {
       const hcode = document.getElementById('lic_hcode').value.trim() || document.getElementById('ehp_hcode').value.trim();
       const res = await fetch('/api/license/status', {
@@ -4668,7 +4898,8 @@ HTML_TEMPLATE = r"""
       if (data.hcode && !document.getElementById('ehp_hcode').value.trim()) document.getElementById('ehp_hcode').value = data.hcode;
       if (!data.server_enabled) document.getElementById('onlineSection').classList.add('hidden');
       if (data.allowed) {
-        document.getElementById('licBadge').textContent = `อนุมัติแล้ว (${data.mode})`;
+        const proTxt = data.step5_enabled ? ' + รายปี' : '';
+        document.getElementById('licBadge').textContent = `อนุมัติแล้ว (${data.mode}${proTxt})`;
         document.getElementById('licBadge').className = 'px-2.5 py-1 rounded-full text-xs font-medium bg-emerald-100 text-emerald-800';
         closeLockModal();
       } else {
@@ -4677,6 +4908,8 @@ HTML_TEMPLATE = r"""
         document.getElementById('licMsg').textContent = data.message || 'กรุณายืนยันสิทธิ์การใช้งาน';
         openLockModal();
       }
+      applyStep5LockUI(Boolean(data.allowed && data.step5_enabled), data.annual_expires_at || '');
+      return data;
     }
     async function activateOffline() {
       const hcode = document.getElementById('lic_hcode').value.trim();
@@ -5368,6 +5601,7 @@ HTML_TEMPLATE = r"""
 
     // ================= Step 5: FDH Error Scanner & 1-Click Auto-Repair =================
     async function openFdhPortalTab() {
+      if (!currentStep5Enabled) { alert('ฟังก์ชันส่วนที่ 5 สำหรับหน่วยบริการแพ็กเกจรายปีเท่านั้น กรุณาติดต่อผู้ดูแลระบบเพื่อเปิดสิทธิ์'); return; }
       const btn = document.getElementById('btnOpenFdh');
       const badge = document.getElementById('fdhErrSummaryBadge');
       btn.disabled = true; btn.textContent = 'กำลังเปิด FDH...';
@@ -5391,6 +5625,7 @@ HTML_TEMPLATE = r"""
     }
 
     async function scanFdhPortalApi() {
+      if (!currentStep5Enabled) { alert('ฟังก์ชันส่วนที่ 5 สำหรับหน่วยบริการแพ็กเกจรายปีเท่านั้น กรุณาติดต่อผู้ดูแลระบบเพื่อเปิดสิทธิ์'); return; }
       saveSettings(true);
       const btn = document.getElementById('btnScanFdhPortal');
       const badge = document.getElementById('fdhErrSummaryBadge');
@@ -5432,6 +5667,7 @@ HTML_TEMPLATE = r"""
     }
 
     async function scanFdhErrors() {
+      if (!currentStep5Enabled) { alert('ฟังก์ชันส่วนที่ 5 สำหรับหน่วยบริการแพ็กเกจรายปีเท่านั้น กรุณาติดต่อผู้ดูแลระบบเพื่อเปิดสิทธิ์'); return; }
       saveSettings(true);
       const btn = document.getElementById('btnScanFdhErrors');
       const badge = document.getElementById('fdhErrSummaryBadge');
@@ -5560,6 +5796,7 @@ HTML_TEMPLATE = r"""
     }
 
     async function autoRepairScannedErrors() {
+      if (!currentStep5Enabled) { alert('ฟังก์ชันส่วนที่ 5 สำหรับหน่วยบริการแพ็กเกจรายปีเท่านั้น กรุณาติดต่อผู้ดูแลระบบเพื่อเปิดสิทธิ์'); return; }
       if (!fdhErrorData || !fdhErrorData.rows || !fdhErrorData.rows.length) {
         alert('กรุณากด "สแกนเคส Error จาก EHP" ก่อนครับ');
         return;
@@ -5580,6 +5817,7 @@ HTML_TEMPLATE = r"""
     }
 
     function exportFdhErrorsCSV() {
+      if (!currentStep5Enabled) { alert('ฟังก์ชันส่วนที่ 5 สำหรับหน่วยบริการแพ็กเกจรายปีเท่านั้น กรุณาติดต่อผู้ดูแลระบบเพื่อเปิดสิทธิ์'); return; }
       if (!fdhErrorData || !fdhErrorData.rows || !fdhErrorData.rows.length) return;
       const typeLabel = {
         auto_fix: 'โปรแกรมซ่อมได้อัตโนมัติ',
@@ -7329,6 +7567,13 @@ def guard_protected_routes():
     st = check_license_state(hcode, force_online=False)
     if not st.get("allowed"):
         return jsonify({"ok": False, "locked": True, "message": st.get("message", "ยังไม่ได้รับการอนุมัติ")}), 403
+    if request.path in ("/api/fdh/open", "/api/fdh/scan-portal", "/api/ehp/scan-errors"):
+        if not st.get("step5_enabled"):
+            return jsonify({
+                "ok": False,
+                "step5_locked": True,
+                "message": "ฟังก์ชันส่วนที่ 5 สงวนสิทธิ์เฉพาะหน่วยบริการแพ็กเกจรายปี กรุณาติดต่อผู้ดูแลระบบเพื่อเปิดสิทธิ์ผ่านหน้า Admin"
+            }), 403
     return None
 
 
@@ -7364,18 +7609,28 @@ def api_license_activate_offline():
     hcode = (data.get("hcode") or "").strip()
     license_key = (data.get("license_key") or "").strip()
     mid = get_machine_id()
-    ok, msg = verify_offline_key(license_key, mid, hcode)
+    ok, msg, s5_enabled, s5_exp = verify_offline_key(license_key, mid, hcode)
     if not ok:
-        return jsonify({"ok": False, "allowed": False, "machine_id": mid, "message": msg})
+        return jsonify({"ok": False, "allowed": False, "step5_enabled": False, "machine_id": mid, "message": msg})
     save_license_cache({
         "mode": "offline",
         "machine_id": mid,
         "hcode": hcode,
         "license_key": license_key.upper(),
         "bind_hash": calc_binding_hash(mid, hcode),
+        "step5_enabled": bool(s5_enabled),
+        "annual_expires_at": s5_exp,
+        "step5_hash": calc_step5_hash(mid, hcode, bool(s5_enabled), s5_exp),
         "activated_at": datetime.utcnow().isoformat()
     })
-    return jsonify({"ok": True, "allowed": True, "machine_id": mid, "message": msg})
+    return jsonify({
+        "ok": True,
+        "allowed": True,
+        "step5_enabled": bool(s5_enabled),
+        "annual_expires_at": s5_exp,
+        "machine_id": mid,
+        "message": msg
+    })
 
 
 @app.route("/api/license/request", methods=["POST"])
