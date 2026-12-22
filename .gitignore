@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+build/
+dist/
+*.xlsx
+*.bak
+test_*.py
+line_b64.txt

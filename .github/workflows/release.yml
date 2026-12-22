@@ -1,0 +1,63 @@
+name: Build & Publish Windows Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "เลขเวอร์ชัน เช่น v2.16.0"
+        required: true
+        default: "v2.16.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install flask pymysql playwright openpyxl pyinstaller
+
+      - name: Build single-file .exe
+        shell: pwsh
+        run: |
+          $argsList = @("--noconfirm", "--onefile", "--noconsole", "--name", "JHCIS_EHP_Pro")
+          if (Test-Path "app.ico") { $argsList += @("--icon", "app.ico") }
+          if (Test-Path "nhso_service_catalog.json.gz") { $argsList += @("--add-data", "nhso_service_catalog.json.gz;.") }
+          elseif (Test-Path "nhso_service_catalog.json") { $argsList += @("--add-data", "nhso_service_catalog.json;.") }
+          if (Test-Path "line.png") { $argsList += @("--add-data", "line.png;.") }
+          $argsList += "jhcis_to_ehp_app.py"
+          pyinstaller @argsList
+
+      - name: Prepare Release Notes & SHA-256
+        shell: pwsh
+        run: |
+          $h = (Get-FileHash -Algorithm SHA256 "dist\JHCIS_EHP_Pro.exe").Hash.ToLower()
+          "SHA256: $h" | Out-File -Encoding utf8 "dist\sha256.txt"
+          $msg = (git log -1 --pretty=%B).Trim()
+          if (-not $msg) { $msg = "ปรับปรุงระบบและแก้ไขบั๊กทั่วไป" }
+          $notes = "- $msg`n`nSHA256: $h"
+          [System.IO.File]::WriteAllText("dist\release_notes.txt", $notes, (New-Object System.Text.UTF8Encoding($false)))
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          name: "JHCIS -> EHP Cloud Pro ${{ github.event.inputs.tag || github.ref_name }}"
+          body_path: dist/release_notes.txt
+          files: |
+            dist/JHCIS_EHP_Pro.exe
+            dist/sha256.txt
