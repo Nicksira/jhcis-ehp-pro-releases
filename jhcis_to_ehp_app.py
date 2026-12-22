@@ -200,10 +200,17 @@ def get_hardware_uuid() -> str:
     return f"{platform.node()}-{platform.machine()}"
 
 
+_CACHED_MACHINE_ID = ""
+
+
 def get_machine_id() -> str:
+    global _CACHED_MACHINE_ID
+    if _CACHED_MACHINE_ID:
+        return _CACHED_MACHINE_ID
     raw = f"{get_hardware_uuid()}|{platform.node()}|{platform.system()}|{platform.machine()}"
     digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16].upper()
-    return f"MID-{digest[:4]}-{digest[4:8]}-{digest[8:12]}-{digest[12:16]}"
+    _CACHED_MACHINE_ID = f"MID-{digest[:4]}-{digest[4:8]}-{digest[8:12]}-{digest[12:16]}"
+    return _CACHED_MACHINE_ID
 
 
 def calc_binding_hash(machine_id: str, hcode: str) -> str:
@@ -4015,7 +4022,7 @@ HTML_TEMPLATE = r"""
         <div class="flex items-center justify-between gap-2">
           <span class="text-slate-500">Machine ID:</span>
           <div class="flex items-center gap-1.5">
-            <code id="lic_mid" class="font-bold text-slate-800">กำลังโหลด...</code>
+            <code id="lic_mid" class="font-bold text-slate-800">{{ machine_id }}</code>
             <button onclick="copyMid()" class="px-2.5 py-1 bg-slate-200 hover:bg-slate-300 rounded-lg text-[11px] font-medium">คัดลอก</button>
           </div>
         </div>
@@ -4747,7 +4754,7 @@ HTML_TEMPLATE = r"""
     let allVisits = [], visibleVisits = [], checkedMap = {}, doneStepMap = {};
     let fdhErrorData = null, fdhErrFilterMode = 'all', fdhErrFilterCode = '';
     let itemCatalogMap = {}, uniqueJhcisItems = [], modalTargetItem = null, catalogSearchTimer = null;
-    let currentTab = 'split', parts = {}, currentMachineId = '';
+    let currentTab = 'split', parts = {}, currentMachineId = {{ machine_id_json | safe }};
     let saveTimer = null, jobPollTimer = null;
 
     function collectSettings() {
@@ -4893,60 +4900,78 @@ HTML_TEMPLATE = r"""
     }
 
     async function refreshLicenseCheck(forceOnline = true) {
-      const hcode = document.getElementById('lic_hcode').value.trim() || document.getElementById('ehp_hcode').value.trim();
-      const res = await fetch('/api/license/status', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ hcode, force_online: forceOnline })
-      });
-      const data = await res.json();
-      currentMachineId = data.machine_id || '';
-      document.getElementById('lic_mid').textContent = currentMachineId;
-      if (data.hcode && !document.getElementById('lic_hcode').value.trim()) document.getElementById('lic_hcode').value = data.hcode;
-      if (data.hcode && !document.getElementById('ehp_hcode').value.trim()) document.getElementById('ehp_hcode').value = data.hcode;
-      if (!data.server_enabled) document.getElementById('onlineSection').classList.add('hidden');
-      if (data.allowed) {
-        const proTxt = data.step5_enabled ? ' + รายปี' : '';
-        document.getElementById('licBadge').textContent = `อนุมัติแล้ว (${data.mode}${proTxt})`;
-        document.getElementById('licBadge').className = 'px-2.5 py-1 rounded-full text-xs font-medium bg-emerald-100 text-emerald-800';
-        closeLockModal();
-      } else {
-        document.getElementById('licBadge').textContent = 'ยังไม่ได้รับอนุมัติ';
-        document.getElementById('licBadge').className = 'px-2.5 py-1 rounded-full text-xs font-medium bg-rose-100 text-rose-700';
-        document.getElementById('licMsg').textContent = data.message || 'กรุณายืนยันสิทธิ์การใช้งาน';
-        openLockModal();
+      const midEl = document.getElementById('lic_mid');
+      if (currentMachineId && midEl && (!midEl.textContent || midEl.textContent.includes('กำลังโหลด'))) {
+        midEl.textContent = currentMachineId;
       }
-      applyStep5LockUI(Boolean(data.allowed && data.step5_enabled), data.annual_expires_at || '');
-      return data;
+      try {
+        const hcode = document.getElementById('lic_hcode').value.trim() || document.getElementById('ehp_hcode').value.trim();
+        const res = await fetch('/api/license/status', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ hcode, force_online: forceOnline })
+        });
+        const data = await res.json();
+        if (data.machine_id) currentMachineId = data.machine_id;
+        if (midEl) midEl.textContent = currentMachineId || '-';
+        if (data.hcode && !document.getElementById('lic_hcode').value.trim()) document.getElementById('lic_hcode').value = data.hcode;
+        if (data.hcode && !document.getElementById('ehp_hcode').value.trim()) document.getElementById('ehp_hcode').value = data.hcode;
+        if (data.server_enabled === false) document.getElementById('onlineSection').classList.add('hidden');
+        if (data.allowed) {
+          const proTxt = data.step5_enabled ? ' + รายปี' : '';
+          document.getElementById('licBadge').textContent = `อนุมัติแล้ว (${data.mode}${proTxt})`;
+          document.getElementById('licBadge').className = 'px-2.5 py-1 rounded-full text-xs font-medium bg-emerald-100 text-emerald-800';
+          closeLockModal();
+        } else {
+          document.getElementById('licBadge').textContent = 'ยังไม่ได้รับอนุมัติ';
+          document.getElementById('licBadge').className = 'px-2.5 py-1 rounded-full text-xs font-medium bg-rose-100 text-rose-700';
+          document.getElementById('licMsg').textContent = data.message || 'กรุณายืนยันสิทธิ์การใช้งาน';
+          openLockModal();
+        }
+        applyStep5LockUI(Boolean(data.allowed && data.step5_enabled), data.annual_expires_at || '');
+        return data;
+      } catch (e) {
+        if (midEl && currentMachineId) midEl.textContent = currentMachineId;
+        document.getElementById('licMsg').textContent = 'ตรวจสอบสิทธิ์ไม่สำเร็จ: ' + (e && e.message ? e.message : e);
+        return null;
+      }
     }
     async function activateOffline() {
-      const hcode = document.getElementById('lic_hcode').value.trim();
-      const license_key = document.getElementById('lic_key_input').value.trim();
-      const res = await fetch('/api/license/activate-offline', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ hcode, license_key })
-      });
-      const data = await res.json();
-      if (data.ok && data.allowed) {
-        document.getElementById('ehp_hcode').value = hcode;
-        saveSettings(true);
-        generateSQL();
-        refreshLicenseCheck(false);
-      } else {
-        document.getElementById('licMsg').textContent = data.message || 'ยืนยันไม่สำเร็จ';
+      try {
+        const hcode = document.getElementById('lic_hcode').value.trim();
+        const license_key = document.getElementById('lic_key_input').value.trim();
+        const res = await fetch('/api/license/activate-offline', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ hcode, license_key })
+        });
+        const data = await res.json();
+        if (data.ok && data.allowed) {
+          document.getElementById('ehp_hcode').value = hcode;
+          saveSettings(true);
+          generateSQL();
+          refreshLicenseCheck(false);
+        } else {
+          document.getElementById('licMsg').textContent = data.message || 'ยืนยันไม่สำเร็จ';
+        }
+      } catch (e) {
+        document.getElementById('licMsg').textContent = 'ยืนยัน License Key ไม่สำเร็จ: ' + (e && e.message ? e.message : e);
       }
     }
     async function requestApproval() {
-      const hcode = document.getElementById('lic_hcode').value.trim();
-      const hosp_name = document.getElementById('lic_hosp_name').value.trim();
-      const res = await fetch('/api/license/request', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ hcode, hosp_name })
-      });
-      const data = await res.json();
-      document.getElementById('licMsg').textContent = data.message || '';
+      try {
+        const hcode = document.getElementById('lic_hcode').value.trim();
+        const hosp_name = document.getElementById('lic_hosp_name').value.trim();
+        const res = await fetch('/api/license/request', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ hcode, hosp_name })
+        });
+        const data = await res.json();
+        document.getElementById('licMsg').textContent = data.message || '';
+      } catch (e) {
+        document.getElementById('licMsg').textContent = 'ส่งคำขอไม่สำเร็จ: ' + (e && e.message ? e.message : e);
+      }
     }
 
     // ================= EHP Auto-Bot Controls =================
@@ -7532,13 +7557,13 @@ FROM ovst o LEFT JOIN ptdepart d ON o.vn = d.vn WHERE o.vstdate BETWEEN '${minDa
       } catch (_) {}
     }
 
-    loadSettings();
-    loadCatalogStatus();
-    generateSQL();
-    refreshLicenseCheck(false);
-    checkEhpStatusNow(true);
+    try { loadSettings(); } catch (e) { console.error('loadSettings error:', e); }
+    try { refreshLicenseCheck(false); } catch (e) { console.error('refreshLicenseCheck error:', e); }
+    try { loadCatalogStatus(); } catch (e) { console.error('loadCatalogStatus error:', e); }
+    try { generateSQL(); } catch (e) { console.error('generateSQL error:', e); }
+    try { checkEhpStatusNow(true); } catch (e) { console.error('checkEhpStatusNow error:', e); }
     setInterval(() => checkEhpStatusNow(false), 4000);
-    checkPostUpdateNotice();
+    try { checkPostUpdateNotice(); } catch (_) {}
     setTimeout(() => checkAppUpdate(false), 2200);
   </script>
 </body>
@@ -7974,6 +7999,7 @@ def is_office_hours(visit_date_str, time_str):
 @app.route("/")
 def index():
     saved_settings_json = json.dumps(load_app_settings(), ensure_ascii=False).replace("</", "<\\/")
+    mid = get_machine_id()
     return render_template_string(
         HTML_TEMPLATE,
         today=date.today().isoformat(),
@@ -7982,6 +8008,8 @@ def index():
         app_version=APP_VERSION,
         is_test_sandbox=IS_TEST_SANDBOX,
         license_server_url=LICENSE_SERVER_URL,
+        machine_id=mid,
+        machine_id_json=json.dumps(mid),
     )
 
 
