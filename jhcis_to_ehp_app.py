@@ -82,7 +82,8 @@ UPDATE_MANIFEST_URL = os.environ.get("EHP_UPDATE_URL", GITHUB_API_LATEST_URL).st
 UPDATE_STATE_FILE = os.path.join(os.path.expanduser("~"), ".jhcis_ehp_update_state.json")
 # ต้องตรงกับ SECRET_KEY ใน Cloudflare Worker
 OFFLINE_SECRET_KEY = os.environ.get("EHP_OFFLINE_SECRET", "CHANGE_THIS_TO_A_STRONG_SECRET_KEY_2026")
-LICENSE_CACHE_FILE = os.path.join(os.path.expanduser("~"), ".jhcis_ehp_license.json")
+LICENSE_CACHE_FILE = os.environ.get("EHP_LICENSE_CACHE_FILE", "").strip() or os.path.join(os.path.expanduser("~"), ".jhcis_ehp_license.json")
+IS_TEST_SANDBOX = os.environ.get("EHP_TEST_MODE", "").strip().lower() in ("1", "true", "yes")
 SETTINGS_FILE = os.path.join(os.path.expanduser("~"), ".jhcis_ehp_settings.json")
 ITEM_MAP_FILE = os.path.join(os.path.expanduser("~"), ".jhcis_ehp_item_map.json")
 USER_CATALOG_CACHE = os.path.join(os.path.expanduser("~"), ".jhcis_ehp_nhso_catalog.json.gz")
@@ -4143,6 +4144,17 @@ HTML_TEMPLATE = r"""
 
   <!-- Main App -->
   <div id="mainApp" class="max-w-[1480px] mx-auto space-y-4">
+    {% if is_test_sandbox %}
+    <div class="bg-amber-50 border border-amber-300 text-amber-900 rounded-2xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs shadow-sm">
+      <div class="font-semibold">
+        โหมดทดสอบ (Sandbox) — ใช้แคชสิทธิ์แยกต่างหาก ไม่กระทบสิทธิ์ตลอดชีพและเซิร์ฟเวอร์จริง | Server: <code class="font-mono bg-amber-100 px-1.5 py-0.5 rounded">{{ license_server_url }}</code>
+      </div>
+      <div class="flex items-center gap-2">
+        <a href="{{ license_server_url }}/admin" target="_blank" rel="noopener" class="px-3 py-1 bg-amber-600 hover:bg-amber-700 text-white font-semibold rounded-xl">เปิดหน้า Admin ทดสอบ ↗</a>
+        <button onclick="refreshLicenseCheck(true)" class="px-3 py-1 bg-white hover:bg-amber-100 border border-amber-300 text-amber-900 font-semibold rounded-xl">รีเฟรชสิทธิ์ทันที</button>
+      </div>
+    </div>
+    {% endif %}
 
     <!-- Top Header -->
     <div class="ios-card p-4 flex flex-wrap items-center justify-between gap-3">
@@ -4875,13 +4887,9 @@ HTML_TEMPLATE = r"""
 
     async function copyAnnualRequestInfo() {
       const hcode = getCurrentHcode() || '-';
-      const txt = `ขอเปิดใช้งานฟังก์ชันส่วนที่ 5 (แพ็กเกจรายปี) โปรแกรม JHCIS → EHP Pro
-รหัสหน่วยบริการ (hcode): ${hcode}
-Machine ID: ${currentMachineId || '-'}`;
+      const txt = `ขอเปิดใช้งานฟังก์ชันส่วนที่ 5 (แพ็กเกจรายปี) โปรแกรม JHCIS → EHP Pro\nรหัสหน่วยบริการ (hcode): ${hcode}\nMachine ID: ${currentMachineId || '-'}`;
       await navigator.clipboard.writeText(txt);
-      alert('คัดลอกข้อมูลสมัครแพ็กเกจรายปีส่ง LINE แล้ว:
-
-' + txt);
+      alert('คัดลอกข้อมูลสมัครแพ็กเกจรายปีส่ง LINE แล้ว:\n\n' + txt);
     }
 
     async function refreshLicenseCheck(forceOnline = true) {
@@ -7972,6 +7980,8 @@ def index():
         line_qr_src=LINE_QR_SRC,
         saved_settings_json=saved_settings_json,
         app_version=APP_VERSION,
+        is_test_sandbox=IS_TEST_SANDBOX,
+        license_server_url=LICENSE_SERVER_URL,
     )
 
 

@@ -6,3 +6,5 @@ dist/
 *.bak
 test_*.py
 line_b64.txt
+run_test_annual_sandbox.py
+.test_annual_*.json
