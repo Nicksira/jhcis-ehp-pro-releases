@@ -71,7 +71,7 @@ LINE_QR_SRC = _load_qr_data_uri()
 app = Flask(__name__)
 
 # ================= ตั้งค่า License Server & ไฟล์ระบบ =================
-APP_VERSION = "2.18.2"
+APP_VERSION = "2.18.3"
 APP_NAME = "JHCIS -> EHP Cloud Pro"
 LICENSE_SERVER_URL = os.environ.get(
     "EHP_LICENSE_SERVER",
@@ -1363,7 +1363,7 @@ class EHPBotWorker:
             return {"ok": False, "message": "หมดเวลารอการตอบสนองจากหน้าต่าง EHP"}
         return box.get("result", {"ok": False, "message": "ไม่มีผลลัพธ์"})
 
-    def start_batch(self, steps: list, cid_password: str, stop_on_error: bool = False, step_delay: float = 0.25, speed_mode: str = "turbo") -> dict:
+    def start_batch(self, steps: list, cid_password: str, stop_on_error: bool = False, step_delay: float = 0.25, speed_mode: str = "turbo", verify_range: dict = None) -> dict:
         self._ensure_thread()
         smode = (speed_mode or "turbo").strip().lower()
         if smode not in ("turbo", "normal", "safe"):
@@ -1392,7 +1392,8 @@ class EHPBotWorker:
             "cid_password": cid_password,
             "stop_on_error": stop_on_error,
             "step_delay": max(0.1, min(5.0, float(step_delay if step_delay is not None else 0.25))),
-            "speed_mode": smode
+            "speed_mode": smode,
+            "verify_range": verify_range if isinstance(verify_range, dict) else None
         }, None, None))
         return {"ok": True, "message": "เริ่มส่งข้อมูลอัตโนมัติแล้ว"}
 
@@ -1450,7 +1451,8 @@ class EHPBotWorker:
                         payload.get("cid_password") or "",
                         bool(payload.get("stop_on_error", False)),
                         float(payload.get("step_delay", 0.25)),
-                        str(payload.get("speed_mode") or "turbo")
+                        str(payload.get("speed_mode") or "turbo"),
+                        payload.get("verify_range")
                     )
                     res = {"ok": True}
                 elif action == "close":
@@ -2382,7 +2384,8 @@ class EHPBotWorker:
         err_keywords = (
             "invalid", "security key", "ไม่อนุญาต", "error", "sql syntax",
             "denied", "unknown column", "doesn't exist", "duplicate",
-            "fail", "exception", "ผิดพลาด", "ไม่สำเร็จ", "cannot", "timeout", "lock wait"
+            "fail", "exception", "ผิดพลาด", "ไม่สำเร็จ", "cannot", "timeout", "lock wait",
+            "incorrect", "truncated", "data too long", "column count", "ambiguous"
         )
         handled_pwd = False
         handled_any = False
@@ -2468,6 +2471,13 @@ class EHPBotWorker:
             last_msg = final_alert
             if any(k in final_alert.lower() for k in err_keywords):
                 return handled_pwd, False, final_alert
+        # ตรวจข้อความ Error ที่หน้า EHP แสดงในแผงด้านล่าง (กรณีไม่เด้ง Popup)
+        panel_msg = self._read_ehp_sql_panel_msg(page)
+        if panel_msg:
+            if any(k in panel_msg.lower() for k in err_keywords):
+                return handled_pwd, False, panel_msg[:260]
+            if not last_msg:
+                last_msg = panel_msg[:180]
         if timed_out:
             return handled_pwd, False, last_msg or "หมดเวลารอการตอบสนองจาก EHP (55 วินาที)"
         return handled_pwd, True, last_msg or "สำเร็จ"
@@ -3553,18 +3563,19 @@ class EHPBotWorker:
             return {
                 "key_wait": 0.12, "blur_wait": 0.15, "set_wait": 0.50,
                 "reset_wait": 0.45, "stable": 0.40, "post_alert": 0.65,
-                "pwd_blur": 0.40, "poll": 0.12, "settle_after_action": 1.3
+                "pwd_blur": 0.40, "poll": 0.12, "settle_after_action": 1.5
             }
         if m == "normal":
             return {
-                "key_wait": 0.08, "blur_wait": 0.10, "set_wait": 0.25,
-                "reset_wait": 0.22, "stable": 0.20, "post_alert": 0.30,
-                "pwd_blur": 0.25, "poll": 0.08, "settle_after_action": 0.75
+                "key_wait": 0.08, "blur_wait": 0.10, "set_wait": 0.30,
+                "reset_wait": 0.25, "stable": 0.25, "post_alert": 0.35,
+                "pwd_blur": 0.28, "poll": 0.08, "settle_after_action": 1.1
             }
+        # turbo: ไวแต่ให้จังหวะ uniGUI ซิงก์ CodeMirror + ตอบผล Execute ชัวร์ 100%
         return {
-            "key_wait": 0.05, "blur_wait": 0.06, "set_wait": 0.14,
-            "reset_wait": 0.12, "stable": 0.12, "post_alert": 0.16,
-            "pwd_blur": 0.18, "poll": 0.05, "settle_after_action": 0.45
+            "key_wait": 0.06, "blur_wait": 0.08, "set_wait": 0.22,
+            "reset_wait": 0.18, "stable": 0.18, "post_alert": 0.25,
+            "pwd_blur": 0.22, "poll": 0.06, "settle_after_action": 0.90
         }
 
     def _inspect_ehp_ui_state(self, page) -> dict:
@@ -3642,12 +3653,49 @@ class EHPBotWorker:
         except Exception:
             return {"busy": False, "dialog": "none"}
 
+    def _read_ehp_sql_panel_msg(self, page) -> str:
+        """อ่านข้อความสถานะ/Error จากแผงด้านล่างของหน้า SQL Query Statement (เช่น Unknown column / SQL syntax / Affected rows)"""
+        try:
+            return str(page.evaluate("""() => {
+                const isBotVis = (el) => {
+                    if (!el || el.offsetParent === null) return false;
+                    const st = window.getComputedStyle(el);
+                    if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) === 0) return false;
+                    const r = el.getBoundingClientRect();
+                    return r.width > 30 && r.height > 10 && r.top >= window.innerHeight * 0.45;
+                };
+                const errRe = /(unknown column|sql syntax|doesn't exist|error|exception|cannot|duplicate|denied|lock wait|incorrect|truncated|invalid|fail|ไม่อนุญาต|ผิดพลาด)/i;
+                const okRe = /(\d+\s*row\(s\)|affected|done|complete|success|execute\s*ok|สำเร็จ)/i;
+                const foundErr = [];
+                const foundOk = [];
+                for (const ta of document.querySelectorAll('textarea')) {
+                    if (!isBotVis(ta) || ta.closest('.x-window')) continue;
+                    const v = (ta.value || '').trim().replace(/\s+/g, ' ');
+                    if (!v) continue;
+                    if (errRe.test(v)) foundErr.push(v.slice(0, 260));
+                    else if (okRe.test(v)) foundOk.push(v.slice(0, 140));
+                }
+                for (const el of document.querySelectorAll('label, .x-component, .x-toolbar-text, .x-form-display-field, span')) {
+                    if (!isBotVis(el) || el.closest('.x-window') || el.children.length > 2) continue;
+                    const t = (el.innerText || '').trim().replace(/\s+/g, ' ');
+                    if (!t || t.length > 300) continue;
+                    if (errRe.test(t)) foundErr.push(t);
+                    else if (okRe.test(t)) foundOk.push(t);
+                }
+                if (foundErr.length) return foundErr[foundErr.length - 1];
+                if (foundOk.length) return foundOk[foundOk.length - 1];
+                return '';
+            }""") or "").strip()
+        except Exception:
+            return ""
+
     def _handle_ehp_dialogs_fast(self, page, cid_password: str, speed_mode: str = "turbo", wait_sec: float = 8.0, max_total_sec: float = 55.0) -> tuple:
         """จัดการ Dialog ยืนยัน/รหัสผ่าน/แจ้งผลสำเร็จแบบ Event-Driven จบงานทันทีที่กดตกลงเสร็จ (เร็วกว่าเดิม 3-4 เท่า)"""
         err_keywords = (
             "invalid", "security key", "ไม่อนุญาต", "error", "sql syntax",
             "denied", "unknown column", "doesn't exist", "duplicate",
-            "fail", "exception", "ผิดพลาด", "ไม่สำเร็จ", "cannot", "timeout", "lock wait"
+            "fail", "exception", "ผิดพลาด", "ไม่สำเร็จ", "cannot", "timeout", "lock wait",
+            "incorrect", "truncated", "data too long", "column count", "ambiguous"
         )
         p_cfg = self._speed_profile(speed_mode)
         handled_pwd = False
@@ -3838,7 +3886,7 @@ class EHPBotWorker:
         _, ok, msg = self._handle_ehp_dialogs_fast(page, cid_password, speed_mode=speed_mode, wait_sec=10.0, max_total_sec=60.0)
         return ok, msg
 
-    def _do_run_batch(self, steps: list, cid_password: str, stop_on_error: bool, step_delay: float = 0.25, speed_mode: str = "turbo"):
+    def _do_run_batch(self, steps: list, cid_password: str, stop_on_error: bool, step_delay: float = 0.25, speed_mode: str = "turbo", verify_range: dict = None):
         page = self._get_live_page()
         if page is None:
             self._append_log({"step": 0, "title": "ตรวจสอบหน้าต่าง EHP", "ok": False, "message": "ยังไม่ได้เปิดหน้าต่าง EHP (Chrome)"})
@@ -3909,10 +3957,57 @@ class EHPBotWorker:
                 if stop_on_error:
                     break
 
+        # ตรวจยืนยันยอดจริงบนฐาน EHP ทันทีหลังจบชุด (กันอาการขึ้นสำเร็จแต่ไม่มีข้อมูลเข้าจริง)
+        verify_note = ""
+        if not self._cancel_event.is_set() and isinstance(verify_range, dict):
+            vs = re.sub(r"[^0-9-]", "", str(verify_range.get("start_date") or ""))[:10]
+            ve = re.sub(r"[^0-9-]", "", str(verify_range.get("end_date") or vs))[:10]
+            if vs and ve:
+                if vs > ve:
+                    vs, ve = ve, vs
+                self._update_job(current_title=f"กำลังตรวจยืนยันยอดจริงในฐาน EHP ({vs} ถึง {ve})...")
+                try:
+                    vsql = (
+                        f"SELECT 'ovst' AS tbl, COUNT(*) AS total FROM ovst WHERE vstdate BETWEEN '{vs}' AND '{ve}' "
+                        f"UNION ALL SELECT 'ready', COUNT(DISTINCT f.vn) FROM fdh_fee_schedule f INNER JOIN ovst o ON o.vn = f.vn "
+                        f"WHERE o.vstdate BETWEEN '{vs}' AND '{ve}' AND f.fdh_fee_schedule_check_req = 'Ready';"
+                    )
+                    vrows, _ = self._run_select_table(page, vsql, ["tbl", "total"], cid_password.strip())
+                    ovst_cnt, ready_cnt = None, None
+                    for r in vrows:
+                        obj, arr = r.get("obj", {}), r.get("arr", [])
+                        k = (obj.get("tbl") or (arr[0] if len(arr) > 0 else "")).strip().lower()
+                        val_s = (obj.get("total") or (arr[1] if len(arr) > 1 else "0")).strip()
+                        val_i = int(val_s) if val_s.isdigit() else 0
+                        if k == "ovst":
+                            ovst_cnt = val_i
+                        elif k == "ready":
+                            ready_cnt = val_i
+                    if ovst_cnt is not None:
+                        if ovst_cnt == 0:
+                            err_cnt += 1
+                            verify_note = " | ⚠ ตรวจฐาน EHP พบ ovst = 0 เคส (กรุณาเช็ก Log Error ด้านบน)"
+                            self._append_log({
+                                "step": total + 1,
+                                "title": f"ตรวจยืนยันยอดจริงในฐาน EHP ({vs} ถึง {ve})",
+                                "ok": False,
+                                "message": "พบ ovst = 0 เคส! ข้อมูลยังไม่เข้าฐาน กรุณาลองโหมด 'ปกติ' หรือดู Error"
+                            })
+                        else:
+                            verify_note = f" | ยืนยันใน EHP: ovst={ovst_cnt} เคส, Ready={ready_cnt if ready_cnt is not None else 0}"
+                            self._append_log({
+                                "step": total + 1,
+                                "title": f"ตรวจยืนยันยอดจริงในฐาน EHP ({vs} ถึง {ve})",
+                                "ok": True,
+                                "message": f"เข้าฐานจริง ovst = {ovst_cnt} เคส | พร้อมส่ง Ready = {ready_cnt if ready_cnt is not None else 0} เคส"
+                            })
+                except Exception:
+                    pass
+
         tot_sec = time.time() - t_batch_start
         time_txt = f"{int(tot_sec // 60)} นาที {int(tot_sec % 60)} วิ" if tot_sec >= 60 else f"{tot_sec:.1f} วินาที"
-        summary = f"เสร็จสิ้น ({time_txt}): สำเร็จ {ok_cnt}/{total} ขั้นตอน" + (f" | พบปัญหา {err_cnt} ขั้นตอน" if err_cnt else " (ครบถ้วน 100%)")
-        self._update_job(running=False, done=True, current_title=summary, summary=summary, elapsed_sec=round(tot_sec, 1), eta_sec=0.0)
+        summary = f"เสร็จสิ้น ({time_txt}): สำเร็จ {ok_cnt}/{total} ขั้นตอน" + (f" | พบปัญหา {err_cnt} ขั้นตอน" if err_cnt else " (ครบถ้วน 100%)") + verify_note
+        self._update_job(running=False, done=True, current_title=summary, summary=summary, error_count=err_cnt, elapsed_sec=round(tot_sec, 1), eta_sec=0.0)
 
     def _do_close(self):
         try:
@@ -5649,7 +5744,11 @@ HTML_TEMPLATE = r"""
           cid_password: cidPass,
           stop_on_error: false,
           step_delay: sc.delay,
-          speed_mode: sc.mode
+          speed_mode: sc.mode,
+          verify_range: (mode === 'full' || mode === 'fix_13f') ? {
+            start_date: document.getElementById('ehp_override_date').value.trim() || document.getElementById('start_date').value,
+            end_date: document.getElementById('ehp_override_date').value.trim() || document.getElementById('end_date').value || document.getElementById('start_date').value
+          } : null
         })
       });
       const data = await res.json();
@@ -6446,7 +6545,7 @@ HTML_TEMPLATE = r"""
         const vn = makeVN(effDate, v.vsttime);
         const ovstost = cfg.ovstostMode === 'auto' ? (v.pdx ? '01' : '00') : cfg.ovstostMode;
         const visitType = cfg.visitTypeMode === 'auto' ? v.auto_visit_type : cfg.visitTypeMode;
-        return `  SELECT ${dayCounter[effDate]} AS day_rn, ${qStr(vn)} AS vn, ${qStr(v.cid)} AS cid, ${qStr(effDate)} AS vstdate, ${qStr(v.vsttime)} AS vsttime, ${qStr(ovstost)} AS ovstost, ${qStr(visitType)} AS visit_type, ${qStr(v.rightcode)} AS rightcode, ${qStr(v.inscl_hint)} AS inscl_hint, ${qStr(v.rightno)} AS rightno, ${qStr(v.hosmain)} AS hospmain, ${qStr(v.hossub)} AS hospsub`;
+        return `  SELECT ${dayCounter[effDate]} AS day_rn, ${qStr(vn)} AS vn, ${qStr(v.cid)} AS cid, ${qStr(effDate)} AS vstdate, ${qStr(v.vsttime)} AS vsttime, ${qStr(ovstost)} AS ovstost, ${qStr(visitType)} AS visit_type, ${qStr(v.rightcode)} AS rightcode, ${qStr(v.inscl_hint)} AS inscl_hint, ${qStr(v.rightno)} AS rightno, ${qStr(v.hosmain)} AS hospmain, ${qStr(v.hossub)} AS hospsub, ${qStr(v.auth_code)} AS auth_code`;
       }).join('\n  UNION ALL\n');
     }
 
@@ -7735,7 +7834,7 @@ SELECT o.vn, o.hn, o.vstdate, o.pttype, o.pttypeno, o.hospmain, o.hospsub, p.cid
   (SELECT COUNT(*) FROM ovst c WHERE c.hn = o.hn AND c.vstdate = o.vstdate),
   (SELECT COUNT(*) FROM ovst c WHERE c.hn = o.hn AND YEAR(c.vstdate) = YEAR(o.vstdate) AND MONTH(c.vstdate) = MONTH(o.vstdate)),
   (SELECT COUNT(*) FROM ovst c WHERE c.hn = o.hn AND YEAR(c.vstdate) = YEAR(o.vstdate)),
-  src.pdx, src.dx0, src.dx1, src.dx2, src.dx3, src.dx4, src.dx5, COALESCE(NULLIF(TRIM(o.doctor), ''), doc.doctor_code), o.spclty, ${vnStatIncomeExpr}, ${vnStatIncomeExpr}, GREATEST(${vnStatIncomeExpr} - src.paid_money, 0), src.paid_money, src.rcpt_money, NULL, ${cfg.incOpitemrece ? "" : 'NULL'}, (SELECT CAST(MIN(rd.debt_id) AS CHAR) FROM rcpt_debt rd WHERE rd.vn = o.vn), o.hcode
+  src.pdx, src.dx0, src.dx1, src.dx2, src.dx3, src.dx4, src.dx5, COALESCE(NULLIF(TRIM(o.doctor), ''), doc.doctor_code), o.spclty, ${vnStatIncomeExpr}, ${vnStatIncomeExpr}, GREATEST(${vnStatIncomeExpr} - src.paid_money, 0), src.paid_money, src.rcpt_money, NULL, ${cfg.incOpitemrece ? "''''''" : 'NULL'}, (SELECT CAST(MIN(rd.debt_id) AS CHAR) FROM rcpt_debt rd WHERE rd.vn = o.vn), o.hcode
 FROM (${vnSrcSQL}) src INNER JOIN ovst o ON o.vn = src.vn INNER JOIN patient p ON p.hn = o.hn CROSS JOIN (${doctorLookupSQL}) doc LEFT JOIN vn_stat v ON v.vn = o.vn WHERE v.vn IS NULL;`
         });
       }
@@ -8469,7 +8568,8 @@ def api_ehp_run_batch():
         step_delay = float(data.get("step_delay", 0.2))
     except (TypeError, ValueError):
         step_delay = 0.2
-    return jsonify(ehp_bot.start_batch(steps, cid_password, stop_on_error, step_delay, speed_mode))
+    verify_range = data.get("verify_range") if isinstance(data.get("verify_range"), dict) else None
+    return jsonify(ehp_bot.start_batch(steps, cid_password, stop_on_error, step_delay, speed_mode, verify_range))
 
 
 @app.route("/api/ehp/cancel", methods=["POST"])
