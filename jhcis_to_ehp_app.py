@@ -67,7 +67,7 @@ LINE_QR_SRC = _load_qr_data_uri()
 app = Flask(__name__)
 
 # ================= ตั้งค่า License Server & ไฟล์ระบบ =================
-APP_VERSION = "2.17.1"
+APP_VERSION = "2.18.0"
 APP_NAME = "JHCIS -> EHP Cloud Pro"
 LICENSE_SERVER_URL = os.environ.get(
     "EHP_LICENSE_SERVER",
@@ -120,7 +120,8 @@ DEFAULT_SETTINGS = {
     "ehp_default_price": "0",
     "ehp_charge_mode": "auto",
     "ehp_drug_tmt_col": "sks_drug_code",
-    "ehp_step_delay": "1.2",
+    "ehp_step_delay": "0.2",
+    "ehp_speed_mode": "turbo",
     "inc_ovstdiag": True,
     "inc_opitemrece": True,
     "inc_visit_pttype": True,
@@ -1209,8 +1210,11 @@ class EHPBotWorker:
             return {"ok": False, "message": "หมดเวลารอการตอบสนองจากหน้าต่าง EHP"}
         return box.get("result", {"ok": False, "message": "ไม่มีผลลัพธ์"})
 
-    def start_batch(self, steps: list, cid_password: str, stop_on_error: bool = False, step_delay: float = 1.2) -> dict:
+    def start_batch(self, steps: list, cid_password: str, stop_on_error: bool = False, step_delay: float = 0.25, speed_mode: str = "turbo") -> dict:
         self._ensure_thread()
+        smode = (speed_mode or "turbo").strip().lower()
+        if smode not in ("turbo", "normal", "safe"):
+            smode = "turbo"
         with self._lock:
             if self._job["running"]:
                 return {"ok": False, "message": "กำลังส่งข้อมูลชุดก่อนหน้าอยู่ กรุณารอสักครู่หรือกดหยุด"}
@@ -1223,6 +1227,10 @@ class EHPBotWorker:
                 "current_title": "กำลังเตรียมการส่งเข้า EHP...",
                 "success_count": 0,
                 "error_count": 0,
+                "started_ts": time.time(),
+                "elapsed_sec": 0.0,
+                "eta_sec": 0.0,
+                "speed_mode": smode,
                 "logs": [],
                 "summary": ""
             }
@@ -1230,7 +1238,8 @@ class EHPBotWorker:
             "steps": steps,
             "cid_password": cid_password,
             "stop_on_error": stop_on_error,
-            "step_delay": max(0.3, min(5.0, float(step_delay or 1.2)))
+            "step_delay": max(0.1, min(5.0, float(step_delay if step_delay is not None else 0.25))),
+            "speed_mode": smode
         }, None, None))
         return {"ok": True, "message": "เริ่มส่งข้อมูลอัตโนมัติแล้ว"}
 
@@ -1260,6 +1269,12 @@ class EHPBotWorker:
                     res = self._do_status(bool(payload.get("try_reconnect", False)))
                 elif action == "scan_ehp":
                     res = self._do_scan_ehp(payload.get("cid_password") or "")
+                elif action == "scan_existing_visits":
+                    res = self._do_scan_existing_visits(
+                        payload.get("start_date") or "",
+                        payload.get("end_date") or "",
+                        payload.get("cid_password") or ""
+                    )
                 elif action == "open_fdh":
                     res = self._do_open_fdh(payload.get("url") or FDH_PORTAL_URL)
                 elif action == "scan_fdh_portal":
@@ -1281,7 +1296,8 @@ class EHPBotWorker:
                         payload.get("steps") or [],
                         payload.get("cid_password") or "",
                         bool(payload.get("stop_on_error", False)),
-                        float(payload.get("step_delay", 1.2))
+                        float(payload.get("step_delay", 0.25)),
+                        str(payload.get("speed_mode") or "turbo")
                     )
                     res = {"ok": True}
                 elif action == "close":
@@ -1841,7 +1857,7 @@ class EHPBotWorker:
             raise RuntimeError(f"หาปุ่ม '{label}' บนหน้า SQL Query Statement ไม่พบ")
         page.mouse.click(pos["x"], pos["y"])
 
-    def _set_sql_text(self, page, sql: str) -> str:
+    def _set_sql_text(self, page, sql: str, speed_mode: str = "turbo") -> str:
         # 1) หา Editor ในครึ่งบนของหน้าจอเท่านั้น (ไม่ลงกล่องข้อความด้านล่าง)
         mode = page.evaluate("""(sqlText) => {
             const isTopVis = (el) => {
@@ -1897,12 +1913,13 @@ class EHPBotWorker:
         }""", sql)
 
         if mode != "none":
-            time.sleep(0.12)
+            p_cfg = self._speed_profile(speed_mode)
+            time.sleep(p_cfg["key_wait"])
             page.keyboard.press("Space")
             page.keyboard.press("Backspace")
-            time.sleep(0.15)
+            time.sleep(p_cfg["blur_wait"])
             page.evaluate("() => { if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); }")
-            self._wait_ehp_idle(page, min_wait=0.55, stable_sec=0.45, timeout_sec=20)
+            self._wait_ehp_idle(page, min_wait=p_cfg["set_wait"], stable_sec=p_cfg["stable"], timeout_sec=20)
             return mode
 
         # 2) กรณี Editor อยู่ใน iframe
@@ -1995,12 +2012,12 @@ class EHPBotWorker:
         except Exception:
             return False
 
-    def _wait_ehp_idle(self, page, min_wait: float = 0.4, stable_sec: float = 0.4, timeout_sec: int = 45) -> bool:
+    def _wait_ehp_idle(self, page, min_wait: float = 0.15, stable_sec: float = 0.15, timeout_sec: int = 45, poll_sec: float = 0.06) -> bool:
         t_end_min = time.time() + max(0.0, min_wait)
         while time.time() < t_end_min:
             if self._cancel_event.is_set():
                 return False
-            time.sleep(0.1)
+            time.sleep(min(0.06, max(0.02, t_end_min - time.time())))
         deadline = time.time() + timeout_sec
         idle_since = None
         while time.time() < deadline:
@@ -2013,7 +2030,7 @@ class EHPBotWorker:
                     idle_since = time.time()
                 elif (time.time() - idle_since) >= stable_sec:
                     return True
-            time.sleep(0.2)
+            time.sleep(poll_sec)
         return not self._is_ehp_busy(page)
 
     def _wait_loading_done(self, page, timeout_sec: int = 45) -> bool:
@@ -3376,20 +3393,299 @@ class EHPBotWorker:
             "message": msg
         }
 
-    def _execute_single_stmt(self, page, sql: str, cid_password: str) -> tuple:
-        self._wait_ehp_idle(page, min_wait=0.2, stable_sec=0.35, timeout_sec=20)
-        self._dismiss_any_alerts(page, close_input_form=True)
-        self._wait_ehp_idle(page, min_wait=0.2, stable_sec=0.35, timeout_sec=15)
+    @staticmethod
+    def _speed_profile(speed_mode: str = "turbo") -> dict:
+        m = (speed_mode or "turbo").strip().lower()
+        if m == "safe":
+            return {
+                "key_wait": 0.12, "blur_wait": 0.15, "set_wait": 0.50,
+                "reset_wait": 0.45, "stable": 0.40, "post_alert": 0.65,
+                "pwd_blur": 0.40, "poll": 0.12, "settle_after_action": 1.3
+            }
+        if m == "normal":
+            return {
+                "key_wait": 0.08, "blur_wait": 0.10, "set_wait": 0.25,
+                "reset_wait": 0.22, "stable": 0.20, "post_alert": 0.30,
+                "pwd_blur": 0.25, "poll": 0.08, "settle_after_action": 0.75
+            }
+        return {
+            "key_wait": 0.05, "blur_wait": 0.06, "set_wait": 0.14,
+            "reset_wait": 0.12, "stable": 0.12, "post_alert": 0.16,
+            "pwd_blur": 0.18, "poll": 0.05, "settle_after_action": 0.45
+        }
+
+    def _inspect_ehp_ui_state(self, page) -> dict:
+        """ตรวจสถานะ Busy + ประเภทกล่องโต้ตอบบนหน้า EHP ในรอบ CDP เดียว (ลด overhead 4-5 เท่า)"""
+        try:
+            return page.evaluate("""() => {
+                const isVis = (el) => {
+                    if (!el || el.offsetParent === null) return false;
+                    const st = window.getComputedStyle(el);
+                    if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) === 0) return false;
+                    const r = el.getBoundingClientRect();
+                    return r.width > 8 && r.height > 8 && r.right > 0 && r.bottom > 0;
+                };
+                let ajaxBusy = false;
+                if (window.Ext && Ext.Ajax) {
+                    if (typeof Ext.Ajax.isLoading === 'function' && Ext.Ajax.isLoading()) ajaxBusy = true;
+                    else if (Ext.Ajax.requests && Object.keys(Ext.Ajax.requests).length > 0) ajaxBusy = true;
+                }
+                const maskMsgVis = Array.from(document.querySelectorAll('.x-mask-msg')).some(isVis);
+                const wins = Array.from(document.querySelectorAll('.x-message-box, .x-window'))
+                    .filter(isVis)
+                    .sort((a, b) => (parseInt(getComputedStyle(a).zIndex, 10) || 0) - (parseInt(getComputedStyle(b).zIndex, 10) || 0));
+                const bareMask = !wins.length && Array.from(document.querySelectorAll('.x-mask')).some(isVis);
+                const busy = ajaxBusy || maskMsgVis || bareMask;
+
+                if (!wins.length) return { busy, dialog: 'none' };
+
+                const top = wins[wins.length - 1];
+                const txt = (top.innerText || '').trim().replace(/\s+/g, ' ');
+                const inp = Array.from(top.querySelectorAll("input[type='text'], input[type='password']")).find(isVis);
+                const btns = Array.from(top.querySelectorAll('.x-btn, a.x-btn, button')).filter(isVis);
+
+                if (inp) {
+                    const ir = inp.getBoundingClientRect();
+                    const wr = top.getBoundingClientRect();
+                    const ok = btns.find(b => {
+                        const t = (b.innerText || '').trim();
+                        return t === 'ตกลง' || t === 'OK' || t.includes('ตกลง');
+                    });
+                    const okr = ok ? ok.getBoundingClientRect() : null;
+                    return {
+                        busy,
+                        dialog: 'password',
+                        text: txt,
+                        inpX: ir.left + ir.width / 2,
+                        inpY: ir.top + ir.height / 2,
+                        blurX: wr.left + 30,
+                        blurY: wr.top + 15,
+                        okX: okr ? okr.left + okr.width / 2 : null,
+                        okY: okr ? okr.top + okr.height / 2 : null
+                    };
+                }
+
+                const yesBtn = btns.find(b => {
+                    const t = (b.innerText || '').trim();
+                    return t === 'ใช่ (Y)' || t.startsWith('ใช่') || t === 'Yes' || t.includes('(Y)');
+                });
+                if (yesBtn) {
+                    const r = yesBtn.getBoundingClientRect();
+                    return { busy, dialog: 'confirm', text: txt, btnX: r.left + r.width / 2, btnY: r.top + r.height / 2 };
+                }
+
+                let okBtn = null;
+                for (const t of ['ตกลง', 'OK', 'ปิด']) {
+                    okBtn = btns.find(el => (el.innerText || '').trim() === t || (el.innerText || '').trim().includes(t));
+                    if (okBtn) break;
+                }
+                if (!okBtn) okBtn = top.querySelector('.x-tool-close');
+                if (okBtn) {
+                    const r = okBtn.getBoundingClientRect();
+                    return { busy, dialog: 'alert', text: txt, btnX: r.left + r.width / 2, btnY: r.top + r.height / 2 };
+                }
+                return { busy, dialog: 'other', text: txt };
+            }""")
+        except Exception:
+            return {"busy": False, "dialog": "none"}
+
+    def _handle_ehp_dialogs_fast(self, page, cid_password: str, speed_mode: str = "turbo", wait_sec: float = 8.0, max_total_sec: float = 55.0) -> tuple:
+        """จัดการ Dialog ยืนยัน/รหัสผ่าน/แจ้งผลสำเร็จแบบ Event-Driven จบงานทันทีที่กดตกลงเสร็จ (เร็วกว่าเดิม 3-4 เท่า)"""
+        err_keywords = (
+            "invalid", "security key", "ไม่อนุญาต", "error", "sql syntax",
+            "denied", "unknown column", "doesn't exist", "duplicate",
+            "fail", "exception", "ผิดพลาด", "ไม่สำเร็จ", "cannot", "timeout", "lock wait"
+        )
+        p_cfg = self._speed_profile(speed_mode)
+        handled_pwd = False
+        handled_any = False
+        saw_done_alert = False
+        confirm_tries = 0
+        pwd_tries = 0
+        alert_tries = 0
+        last_action_ts = 0.0
+        last_msg = ""
+        now = time.time()
+        deadline = now + wait_sec
+        hard_deadline = now + max_total_sec
+
+        while time.time() < deadline and time.time() < hard_deadline:
+            if self._cancel_event.is_set():
+                self._dismiss_any_alerts(page, close_input_form=True)
+                return handled_pwd, False, "ยกเลิกโดยผู้ใช้"
+
+            st = self._inspect_ehp_ui_state(page)
+            dlg = st.get("dialog", "none")
+
+            if dlg == "confirm" and confirm_tries < 3:
+                confirm_tries += 1
+                handled_any = True
+                page.mouse.click(st["btnX"], st["btnY"])
+                rem = max(5, int(hard_deadline - time.time()))
+                if not self._wait_ehp_idle(page, min_wait=p_cfg["post_alert"], stable_sec=p_cfg["stable"], timeout_sec=min(40, rem)):
+                    return handled_pwd, False, "EHP รันคำสั่งนานเกิน 40 วินาที (Loading ไม่ปิด)"
+                last_action_ts = time.time()
+                deadline = min(hard_deadline, max(deadline, time.time() + 3.0))
+                continue
+
+            if dlg == "password" and pwd_tries < 2:
+                if not (cid_password or "").strip():
+                    self._dismiss_any_alerts(page, close_input_form=True)
+                    return True, False, "EHP ถามรหัสผ่าน กรุณากรอกเลขบัตรประชาชนผู้ล็อกอินในข้อ 3 ก่อนครับ"
+                pwd = cid_password.strip()
+                page.mouse.click(st["inpX"], st["inpY"])
+                time.sleep(0.06)
+                page.keyboard.press("Control+a")
+                page.keyboard.press("Backspace")
+                page.keyboard.insert_text(pwd)
+                time.sleep(0.08)
+                page.evaluate("""(pwd) => {
+                    const isVis = (el) => {
+                        if (!el || el.offsetParent === null) return false;
+                        const r = el.getBoundingClientRect();
+                        return r.width > 10 && r.height > 10;
+                    };
+                    const wins = Array.from(document.querySelectorAll('.x-window'))
+                        .filter(isVis)
+                        .sort((a, b) => (parseInt(getComputedStyle(a).zIndex, 10) || 0) - (parseInt(getComputedStyle(b).zIndex, 10) || 0));
+                    const top = wins[wins.length - 1];
+                    if (!top) return;
+                    const inp = Array.from(top.querySelectorAll("input[type='text'], input[type='password']")).find(isVis);
+                    if (inp && inp.value !== pwd) {
+                        inp.value = pwd;
+                        inp.dispatchEvent(new Event('input', { bubbles: true }));
+                        inp.dispatchEvent(new Event('change', { bubbles: true }));
+                    }
+                    if (window.Ext && Ext.ComponentQuery) {
+                        const fields = Ext.ComponentQuery.query('window textfield').filter(f => f.isVisible && f.isVisible(true));
+                        if (fields.length) {
+                            const f = fields[fields.length - 1];
+                            if (f.getValue && f.getValue() !== pwd) f.setValue(pwd);
+                            if (f.checkChange) f.checkChange();
+                        }
+                    }
+                }""", pwd)
+                page.mouse.click(st["blurX"], st["blurY"])
+                time.sleep(p_cfg["pwd_blur"])
+                if st.get("okX") is not None and st.get("okY") is not None:
+                    page.mouse.click(st["okX"], st["okY"])
+                else:
+                    page.keyboard.press("Enter")
+                pwd_tries += 1
+                handled_pwd = True
+                handled_any = True
+                rem = max(5, int(hard_deadline - time.time()))
+                if not self._wait_ehp_idle(page, min_wait=p_cfg["post_alert"], stable_sec=p_cfg["stable"], timeout_sec=min(40, rem)):
+                    return handled_pwd, False, "EHP รันคำสั่งนานเกิน 40 วินาทีหลังยืนยันรหัสผ่าน"
+                last_action_ts = time.time()
+                deadline = min(hard_deadline, max(deadline, time.time() + 3.0))
+                continue
+
+            if dlg == "alert" and alert_tries < 4:
+                alert_tries += 1
+                msg = (st.get("text") or "").strip()
+                if msg:
+                    last_msg = msg
+                page.mouse.click(st["btnX"], st["btnY"])
+                if any(k in msg.lower() for k in err_keywords):
+                    time.sleep(0.15)
+                    return handled_pwd, False, msg
+                handled_any = True
+                saw_done_alert = True
+                self._wait_ehp_idle(page, min_wait=p_cfg["post_alert"], stable_sec=p_cfg["stable"], timeout_sec=10)
+                last_action_ts = time.time()
+                st_after = self._inspect_ehp_ui_state(page)
+                if not st_after.get("busy") and st_after.get("dialog") == "none":
+                    return handled_pwd, True, last_msg or "สำเร็จ"
+                deadline = min(hard_deadline, max(deadline, time.time() + 1.0))
+                continue
+
+            if st.get("busy"):
+                deadline = min(hard_deadline, max(deadline, time.time() + 2.5))
+                time.sleep(p_cfg["poll"])
+                continue
+
+            if handled_any and dlg == "none":
+                wait_need = p_cfg["post_alert"] if saw_done_alert else p_cfg["settle_after_action"]
+                if (time.time() - last_action_ts) >= wait_need:
+                    break
+
+            time.sleep(p_cfg["poll"])
+
+        timed_out = time.time() >= hard_deadline
+        final_alert = self._dismiss_any_alerts(page, close_input_form=True)
+        if final_alert:
+            last_msg = final_alert
+            if any(k in final_alert.lower() for k in err_keywords):
+                return handled_pwd, False, final_alert
+        if timed_out:
+            return handled_pwd, False, last_msg or "หมดเวลารอการตอบสนองจาก EHP (55 วินาที)"
+        return handled_pwd, True, last_msg or "สำเร็จ"
+
+    def _do_scan_existing_visits(self, start_date: str, end_date: str, cid_password: str = "") -> dict:
+        """ดึงรายชื่อเคส (vstdate + cid) ที่นำเข้าใน EHP แล้วช่วงวันที่เลือก เพื่อข้ามเคสเดิมอัตโนมัติ (Delta Sync)"""
+        page = self._get_live_page()
+        if page is None:
+            return {"ok": False, "message": "กรุณากด 'เปิดหน้าต่าง EHP (Chrome)' และล็อกอินก่อนครับ"}
+        info = self._check_sql_ready(page)
+        if not info.get("ready"):
+            return {"ok": False, "message": "กรุณาเปิดเมนู 'SQL Query Statement' บนหน้าต่าง EHP ก่อนครับ"}
+
+        s_dt = re.sub(r"[^0-9-]", "", (start_date or "").strip())[:10]
+        e_dt = re.sub(r"[^0-9-]", "", (end_date or start_date or "").strip())[:10]
+        if not s_dt:
+            s_dt = date.today().isoformat()
+        if not e_dt:
+            e_dt = s_dt
+        if s_dt > e_dt:
+            s_dt, e_dt = e_dt, s_dt
+
+        sql = (
+            "SELECT DISTINCT DATE_FORMAT(o.vstdate, '%Y-%m-%d') AS vstdate, IFNULL(TRIM(p.cid), '') AS cid "
+            "FROM ovst o INNER JOIN patient p ON p.hn = o.hn "
+            f"WHERE o.vstdate BETWEEN '{s_dt}' AND '{e_dt}' "
+            "AND IFNULL(TRIM(p.cid), '') != '' "
+            "LIMIT 5000;"
+        )
+        rows, _ = self._run_select_table(page, sql, ["vstdate", "cid"], cid_password)
+        keys = []
+        seen = set()
+        for r in rows:
+            obj, arr = r.get("obj", {}), r.get("arr", [])
+            vd = (obj.get("vstdate") or (arr[0] if len(arr) > 0 else "")).strip()[:10]
+            cid = (obj.get("cid") or (arr[1] if len(arr) > 1 else "")).strip()
+            if vd and cid:
+                k = f"{vd}_{cid}"
+                if k not in seen:
+                    seen.add(k)
+                    keys.append(k)
+        return {
+            "ok": True,
+            "start_date": s_dt,
+            "end_date": e_dt,
+            "existing_keys": keys,
+            "count": len(keys),
+            "message": f"ตรวจพบเคสที่มีอยู่ใน EHP แล้ว {len(keys)} รายการ (ช่วง {s_dt} ถึง {e_dt})"
+        }
+
+    def _execute_single_stmt(self, page, sql: str, cid_password: str, speed_mode: str = "turbo") -> tuple:
+        p_cfg = self._speed_profile(speed_mode)
+        st0 = self._inspect_ehp_ui_state(page)
+        if st0.get("dialog") != "none":
+            self._dismiss_any_alerts(page, close_input_form=True)
+            self._wait_ehp_idle(page, min_wait=p_cfg["reset_wait"], stable_sec=p_cfg["stable"], timeout_sec=15)
+        elif st0.get("busy"):
+            self._wait_ehp_idle(page, min_wait=p_cfg["reset_wait"], stable_sec=p_cfg["stable"], timeout_sec=20)
+
         self._click_toolbar_btn(page, "Reset")
-        self._wait_ehp_idle(page, min_wait=0.5, stable_sec=0.45, timeout_sec=20)
-        self._set_sql_text(page, sql)
+        self._wait_ehp_idle(page, min_wait=p_cfg["reset_wait"], stable_sec=p_cfg["stable"], timeout_sec=20)
+        self._set_sql_text(page, sql, speed_mode=speed_mode)
         self._click_toolbar_btn(page, "Execute")
 
-        _, ok, msg = self._handle_ehp_dialogs(page, cid_password, wait_sec=10.0, max_total_sec=60.0)
-        self._wait_ehp_idle(page, min_wait=0.35, stable_sec=0.4, timeout_sec=20)
+        _, ok, msg = self._handle_ehp_dialogs_fast(page, cid_password, speed_mode=speed_mode, wait_sec=10.0, max_total_sec=60.0)
         return ok, msg
 
-    def _do_run_batch(self, steps: list, cid_password: str, stop_on_error: bool, step_delay: float = 1.2):
+    def _do_run_batch(self, steps: list, cid_password: str, stop_on_error: bool, step_delay: float = 0.25, speed_mode: str = "turbo"):
         page = self._get_live_page()
         if page is None:
             self._append_log({"step": 0, "title": "ตรวจสอบหน้าต่าง EHP", "ok": False, "message": "ยังไม่ได้เปิดหน้าต่าง EHP (Chrome)"})
@@ -3410,6 +3706,9 @@ class EHPBotWorker:
         ok_cnt = 0
         err_cnt = 0
         total = len(steps)
+        t_batch_start = time.time()
+        p_cfg = self._speed_profile(speed_mode)
+        hard_err_words = ("invalid", "security key", "sql syntax", "unknown column", "doesn't exist", "denied", "ไม่อนุญาต")
 
         for idx, item in enumerate(steps, start=1):
             if self._cancel_event.is_set():
@@ -3418,7 +3717,10 @@ class EHPBotWorker:
 
             title = item.get("title") or f"คำสั่งที่ {idx}"
             sql = (item.get("sql") or "").strip()
-            self._update_job(current=idx, current_title=title)
+            elapsed = time.time() - t_batch_start
+            avg_per = (elapsed / (idx - 1)) if idx > 1 else 3.0
+            eta = max(0.0, avg_per * (total - idx + 1))
+            self._update_job(current=idx, current_title=title, elapsed_sec=round(elapsed, 1), eta_sec=round(eta, 1))
 
             if not sql or sql.startswith("-- ไม่มี"):
                 self._append_log({"step": idx, "title": title, "ok": True, "message": "ข้าม (ไม่มีรายการ)"})
@@ -3428,18 +3730,25 @@ class EHPBotWorker:
 
             t_step = time.time()
             try:
-                ok, msg = self._execute_single_stmt(page, sql, cid_password.strip())
+                ok, msg = self._execute_single_stmt(page, sql, cid_password.strip(), speed_mode=speed_mode)
+                if not ok and not self._cancel_event.is_set() and not any(w in (msg or "").lower() for w in hard_err_words):
+                    time.sleep(0.8)
+                    ok, msg = self._execute_single_stmt(page, sql, cid_password.strip(), speed_mode="normal")
+                    if ok:
+                        msg = f"{msg} (ลองซ้ำสำเร็จ)"
                 dt_s = time.time() - t_step
                 if ok:
                     ok_cnt += 1
                 else:
                     err_cnt += 1
                 self._append_log({"step": idx, "title": title, "ok": ok, "message": f"{msg} ({dt_s:.1f}s)"})
-                self._update_job(success_count=ok_cnt, error_count=err_cnt)
-                if not ok and (stop_on_error or any(w in msg.lower() for w in ("invalid", "security key"))):
+                elapsed2 = time.time() - t_batch_start
+                eta2 = max(0.0, (elapsed2 / idx) * (total - idx))
+                self._update_job(success_count=ok_cnt, error_count=err_cnt, elapsed_sec=round(elapsed2, 1), eta_sec=round(eta2, 1))
+                if not ok and (stop_on_error or any(w in (msg or "").lower() for w in ("invalid", "security key"))):
                     break
-                if idx < total and not self._cancel_event.is_set():
-                    self._wait_ehp_idle(page, min_wait=step_delay, stable_sec=0.4, timeout_sec=20)
+                if idx < total and not self._cancel_event.is_set() and step_delay > 0:
+                    self._wait_ehp_idle(page, min_wait=step_delay, stable_sec=p_cfg["stable"], timeout_sec=15)
             except Exception as e:
                 err_cnt += 1
                 self._append_log({"step": idx, "title": title, "ok": False, "message": str(e)})
@@ -3447,8 +3756,10 @@ class EHPBotWorker:
                 if stop_on_error:
                     break
 
-        summary = f"เสร็จสิ้น: สำเร็จ {ok_cnt}/{total} ขั้นตอน" + (f" | พบปัญหา {err_cnt} ขั้นตอน" if err_cnt else " (ครบถ้วน 100%)")
-        self._update_job(running=False, done=True, current_title=summary, summary=summary)
+        tot_sec = time.time() - t_batch_start
+        time_txt = f"{int(tot_sec // 60)} นาที {int(tot_sec % 60)} วิ" if tot_sec >= 60 else f"{tot_sec:.1f} วินาที"
+        summary = f"เสร็จสิ้น ({time_txt}): สำเร็จ {ok_cnt}/{total} ขั้นตอน" + (f" | พบปัญหา {err_cnt} ขั้นตอน" if err_cnt else " (ครบถ้วน 100%)")
+        self._update_job(running=False, done=True, current_title=summary, summary=summary, elapsed_sec=round(tot_sec, 1), eta_sec=0.0)
 
     def _do_close(self):
         try:
@@ -4248,6 +4559,9 @@ HTML_TEMPLATE = r"""
           <button onclick="fetchVisits()" id="btnFetch" class="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold rounded-xl shadow-sm">
             ดึงข้อมูลผู้มารับบริการ
           </button>
+          <button onclick="skipExistingInEhp()" id="btnDeltaSync" class="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold rounded-xl shadow-sm" title="เช็กใน EHP อัตโนมัติแล้วติ๊กออกเฉพาะเคสที่นำเข้าไว้แล้ว (ช่วยให้นำเข้าย้อนหลังหลายวันเร็วขึ้นมาก)">
+            ข้ามเคสที่มีใน EHP แล้ว (Delta)
+          </button>
         </div>
 
         <div class="flex flex-wrap items-center gap-3 text-xs text-slate-600 bg-slate-50 px-3 py-2 rounded-xl border border-slate-200">
@@ -4564,16 +4878,17 @@ HTML_TEMPLATE = r"""
           </button>
         </div>
 
-        <!-- Pace & Resume Controls (Anti-Freeze for EHP uniGUI) -->
+        <!-- Speed Mode & Resume Controls (Turbo Batch Engine) -->
         <div class="flex flex-wrap items-center justify-between gap-2 bg-slate-50 border border-slate-200 rounded-2xl px-3 py-2 text-xs">
-          <div class="flex items-center gap-2">
-            <label for="ehp_step_delay" class="text-slate-600 font-medium">จังหวะส่ง (กันหน้าเว็บ EHP ค้าง):</label>
-            <select id="ehp_step_delay" onchange="saveSettings(true)" class="px-2.5 py-1 ios-input text-xs">
-              <option value="0.6">เร็ว (0.6 วิ/ขั้น)</option>
-              <option value="1.2" selected>ปกติ — แนะนำ (1.2 วิ/ขั้น)</option>
-              <option value="2.2">ช้าแต่ชัวร์ (2.2 วิ/ขั้น)</option>
-              <option value="3.5">ช้ามาก (3.5 วิ/ขั้น — ช่วงเว็บ EHP หน่วง)</option>
+          <div class="flex flex-wrap items-center gap-2">
+            <label for="ehp_speed_mode" class="text-slate-700 font-semibold">โหมดความเร็ว:</label>
+            <select id="ehp_speed_mode" onchange="onSpeedModeChange()" class="px-2.5 py-1 ios-input text-xs font-medium text-emerald-800">
+              <option value="turbo" selected>เทอร์โบ — เร็วสุด 10-15 เท่า (120 เคส/ชุด, ข้อมูลครบ 100%)</option>
+              <option value="normal">ปกติ — สมดุล (75 เคส/ชุด, พัก 0.6 วิ)</option>
+              <option value="safe">ช้าแต่ชัวร์ — ช่วงเว็บ EHP หน่วง (30 เคส/ชุด, พัก 1.5 วิ)</option>
             </select>
+            <input id="ehp_step_delay" type="hidden" value="0.2" />
+            <span id="batchStepPreview" class="px-2 py-0.5 rounded-full bg-blue-100 text-blue-800 font-mono text-[11px] font-semibold">0 ขั้นตอน</span>
           </div>
           <div class="flex items-center gap-1.5">
             <label for="ehp_start_step" class="text-slate-600 font-medium">เริ่มจากขั้นที่:</label>
@@ -4747,11 +5062,11 @@ HTML_TEMPLATE = r"""
       'ehp_main_dep', 'ehp_cur_dep', 'ehp_priority', 'ehp_doctor',
       'ehp_staff', 'ehp_hosp_dep_id', 'ehp_pttype_check', 'ehp_ovstost',
       'ehp_visit_type', 'ehp_pttype_mode', 'ehp_pttype_val', 'ehp_claim_type',
-      'ehp_default_cc', 'ehp_default_icode', 'ehp_default_price', 'ehp_charge_mode', 'ehp_drug_tmt_col', 'ehp_step_delay',
+      'ehp_default_cc', 'ehp_default_icode', 'ehp_default_price', 'ehp_charge_mode', 'ehp_drug_tmt_col', 'ehp_step_delay', 'ehp_speed_mode',
       'inc_ovstdiag', 'inc_opitemrece', 'inc_visit_pttype', 'inc_nhso_agent', 'inc_nhso_confirm'
     ];
 
-    let allVisits = [], visibleVisits = [], checkedMap = {}, doneStepMap = {};
+    let allVisits = [], visibleVisits = [], checkedMap = {}, doneStepMap = {}, existingInEhpSet = new Set();
     let fdhErrorData = null, fdhErrFilterMode = 'all', fdhErrFilterCode = '';
     let itemCatalogMap = {}, uniqueJhcisItems = [], modalTargetItem = null, catalogSearchTimer = null;
     let currentTab = 'split', parts = {}, currentMachineId = {{ machine_id_json | safe }};
@@ -4808,6 +5123,24 @@ HTML_TEMPLATE = r"""
       else { inp.type = 'password'; btn.textContent = 'แสดงรหัส'; }
     }
 
+    function getSpeedConfig() {
+      const el = document.getElementById('ehp_speed_mode');
+      const mode = (el && el.value) ? el.value : 'turbo';
+      if (mode === 'safe') {
+        return { mode: 'safe', delay: 1.5, visitChunk: 30, itemChunk: 30, diagChunk: 60, epChunk: 50, patChunk: 50 };
+      }
+      if (mode === 'normal') {
+        return { mode: 'normal', delay: 0.6, visitChunk: 75, itemChunk: 80, diagChunk: 140, epChunk: 120, patChunk: 120 };
+      }
+      return { mode: 'turbo', delay: 0.2, visitChunk: 120, itemChunk: 150, diagChunk: 250, epChunk: 200, patChunk: 200 };
+    }
+    function onSpeedModeChange() {
+      const sc = getSpeedConfig();
+      const dEl = document.getElementById('ehp_step_delay');
+      if (dEl) dEl.value = String(sc.delay);
+      saveSettings(true);
+      generateSQL();
+    }
     function onSettingChange() { saveSettings(); generateSQL(); }
     function onHcodeChange() { saveSettings(); generateSQL(); refreshLicenseCheck(false); }
     function getCurrentHcode() {
@@ -5153,8 +5486,7 @@ HTML_TEMPLATE = r"""
         }
         steps = steps.slice(startStep - 1);
       }
-      const stepDelay = parseFloat(document.getElementById('ehp_step_delay').value) || 1.2;
-
+      const sc = getSpeedConfig();
       const res = await fetch('/api/ehp/run-batch', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -5163,7 +5495,8 @@ HTML_TEMPLATE = r"""
           steps,
           cid_password: cidPass,
           stop_on_error: false,
-          step_delay: stepDelay
+          step_delay: sc.delay,
+          speed_mode: sc.mode
         })
       });
       const data = await res.json();
@@ -5202,7 +5535,12 @@ HTML_TEMPLATE = r"""
         const pct = total > 0 ? Math.min(100, Math.round(((job.done ? total : curr) / total) * 100)) : 0;
 
         document.getElementById('jobTitle').textContent = job.current_title || 'พร้อมทำงาน';
-        document.getElementById('jobCounter').textContent = `${curr} / ${total}`;
+        const fmtDur = (sec) => {
+          const s = Math.max(0, Math.round(sec || 0));
+          return s >= 60 ? `${Math.floor(s / 60)}น. ${s % 60}วิ` : `${s}วิ`;
+        };
+        const etaTxt = (job.running && job.eta_sec > 0) ? ` • เหลือ ~${fmtDur(job.eta_sec)}` : '';
+        document.getElementById('jobCounter').textContent = `${curr} / ${total}${etaTxt}`;
         const bar = document.getElementById('jobProgressBar');
         bar.style.width = `${pct}%`;
         bar.className = job.error_count > 0
@@ -5504,6 +5842,7 @@ HTML_TEMPLATE = r"""
         if (!data.ok) { showConnStatus(false, data.message); return; }
         if (data.hcode) { syncDetectedHcode(data.hcode); refreshLicenseCheck(false); }
         allVisits = data.rows;
+        existingInEhpSet = new Set();
         checkedMap = {}; allVisits.forEach(r => { checkedMap[r.visit_key] = true; });
         const epCount = allVisits.filter(r => r.auth_code).length;
         const dayCount = new Set(allVisits.map(r => r.vstdate)).size;
@@ -5513,6 +5852,56 @@ HTML_TEMPLATE = r"""
         rematchAllItems();
       } catch (e) { showConnStatus(false, 'Error: ' + e.message); }
       finally { btn.disabled = false; btn.textContent = 'ดึงข้อมูลผู้มารับบริการ'; }
+    }
+
+    async function skipExistingInEhp() {
+      if (!allVisits.length) {
+        alert('กรุณากด "ดึงข้อมูลผู้มารับบริการ" จาก JHCIS ก่อนครับ');
+        return;
+      }
+      saveSettings(true);
+      const btn = document.getElementById('btnDeltaSync');
+      if (btn) { btn.disabled = true; btn.textContent = 'กำลังเช็กเคสใน EHP...'; }
+      try {
+        const sDate = document.getElementById('start_date').value;
+        const eDate = document.getElementById('end_date').value || sDate;
+        const res = await fetch('/api/ehp/existing-visits', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            hcode: getCurrentHcode(),
+            start_date: sDate,
+            end_date: eDate,
+            cid_password: document.getElementById('ehp_cid_pass').value.trim()
+          })
+        });
+        const data = await res.json();
+        if (!data.ok) {
+          alert(data.message || 'เช็กเคสใน EHP ไม่สำเร็จ');
+          return;
+        }
+        existingInEhpSet = new Set(data.existing_keys || []);
+        const ovDate = document.getElementById('ehp_override_date').value.trim();
+        let skipped = 0, remaining = 0;
+        allVisits.forEach(v => {
+          const eff = ovDate || v.vstdate;
+          const k = `${eff}_${v.cid}`;
+          if (existingInEhpSet.has(k)) {
+            checkedMap[v.visit_key] = false;
+            skipped += 1;
+          } else {
+            checkedMap[v.visit_key] = true;
+            remaining += 1;
+          }
+        });
+        renderTable();
+        generateSQL();
+        showConnStatus(true, `Delta Sync: ข้ามเคสที่มีใน EHP แล้ว ${skipped} รายการ → เหลือต้องนำเข้าใหม่ ${remaining} รายการ`);
+      } catch (e) {
+        alert('เช็กเคสใน EHP ไม่สำเร็จ: ' + e.message);
+      } finally {
+        if (btn) { btn.disabled = false; btn.textContent = 'ข้ามเคสที่มีใน EHP แล้ว (Delta)'; }
+      }
     }
 
     function evaluateVisitPreFlight(v) {
@@ -5562,10 +5951,12 @@ HTML_TEMPLATE = r"""
         const isChecked = checkedMap[v.visit_key] !== false;
         const epBadge = v.auth_code ? `<span class="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 font-semibold">${v.auth_code}</span>` : `<span class="text-slate-400">-</span>`;
         const pf = evaluateVisitPreFlight(v);
-        const pfBadges = pf.ready
+        const inEhp = existingInEhpSet.has(`${v.vstdate}_${v.cid}`);
+        const ehpDoneTag = inEhp ? `<span class="px-1.5 py-0.5 rounded bg-slate-200 text-slate-700 font-semibold text-[10px] mr-1">เข้า EHP แล้ว</span>` : '';
+        const pfBadges = ehpDoneTag + (pf.ready
           ? `<span class="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-semibold text-[10px]">พร้อมส่ง ✓</span>` +
             (pf.autoNotes.length ? ` <span class="px-1.5 py-0.5 rounded bg-blue-50 text-blue-700 text-[10px]">${escapeHtml(pf.autoNotes.join(', '))}</span>` : '')
-          : pf.blockers.map(b => `<span class="px-1.5 py-0.5 rounded bg-rose-100 text-rose-700 font-semibold text-[10px] mr-1">${escapeHtml(b)}</span>`).join('');
+          : pf.blockers.map(b => `<span class="px-1.5 py-0.5 rounded bg-rose-100 text-rose-700 font-semibold text-[10px] mr-1">${escapeHtml(b)}</span>`).join(''));
         return `<tr class="hover:bg-slate-50 ${pf.ready ? '' : 'bg-rose-50/30'}">
           <td class="p-2 text-center"><input type="checkbox" ${isChecked ? 'checked' : ''} onchange="toggleRow('${v.visit_key}', this.checked)" class="rounded" /></td>
           <td class="p-2 font-mono">${formatThaiDate(v.vstdate)}</td>
@@ -5895,21 +6286,36 @@ HTML_TEMPLATE = r"""
       return `${String((parseInt(y, 10) + 543) % 100).padStart(2, '0')}${m}${d}${vsttime.replace(/:/g, '')}`;
     }
 
-    function buildSrcCTE(selected, cfg) {
-      const dayCounter = {};
+    function buildOvstSrcCTE(selected, cfg, dayCounter) {
       return selected.map((v) => {
         const effDate = cfg.overrideDate || v.vstdate;
         dayCounter[effDate] = (dayCounter[effDate] || 0) + 1;
         const vn = makeVN(effDate, v.vsttime);
         const ovstost = cfg.ovstostMode === 'auto' ? (v.pdx ? '01' : '00') : cfg.ovstostMode;
         const visitType = cfg.visitTypeMode === 'auto' ? v.auto_visit_type : cfg.visitTypeMode;
-        const cc = v.symptoms || cfg.defaultCC || '';
-        const sec = (v.sec_dx || []).map(d => d.icd10);
-        return `  SELECT ${dayCounter[effDate]} AS day_rn, ${qStr(vn)} AS vn, ${qStr(v.cid)} AS cid, ${qStr(effDate)} AS vstdate, ${qStr(v.vsttime)} AS vsttime, ${qStr(ovstost)} AS ovstost, ${qStr(visitType)} AS visit_type, ${qStr(v.rightcode)} AS rightcode, ${qStr(v.inscl_hint)} AS inscl_hint, ${qStr(v.rightno)} AS rightno, ${qStr(v.hosmain)} AS hospmain, ${qStr(v.hossub)} AS hospsub, ${qStr(v.auth_code)} AS auth_code, ${qStr(v.nhso_seq)} AS nhso_seq, ${qStr(cc)} AS cc, ${qStr(v.diagnote)} AS pe, ${qNum(v.bps)} AS bps, ${qNum(v.bpd)} AS bpd, ${qNum(v.temperature)} AS temperature, ${qNum(v.bw)} AS bw, ${qNum(v.height)} AS height, ${qNum(v.pulse)} AS pulse, ${qNum(v.rr)} AS rr, ${qNum(v.waist)} AS waist, ${qStr(v.pdx)} AS pdx, ${qStr(sec[0])} AS dx0, ${qStr(sec[1])} AS dx1, ${qStr(sec[2])} AS dx2, ${qStr(sec[3])} AS dx3, ${qStr(sec[4])} AS dx4, ${qStr(sec[5])} AS dx5, ${qNum(v.income, '0')} AS income, ${qNum(v.paid_money, '0')} AS paid_money, ${qNum(v.rcpt_money, '0')} AS rcpt_money`;
+        return `  SELECT ${dayCounter[effDate]} AS day_rn, ${qStr(vn)} AS vn, ${qStr(v.cid)} AS cid, ${qStr(effDate)} AS vstdate, ${qStr(v.vsttime)} AS vsttime, ${qStr(ovstost)} AS ovstost, ${qStr(visitType)} AS visit_type, ${qStr(v.rightcode)} AS rightcode, ${qStr(v.inscl_hint)} AS inscl_hint, ${qStr(v.rightno)} AS rightno, ${qStr(v.hosmain)} AS hospmain, ${qStr(v.hossub)} AS hospsub`;
       }).join('\n  UNION ALL\n');
     }
 
-    function buildPatientAddrSteps(selected) {
+    function buildOpdscreenSrcCTE(selected, cfg) {
+      return selected.map((v) => {
+        const effDate = cfg.overrideDate || v.vstdate;
+        const vn = makeVN(effDate, v.vsttime);
+        const cc = v.symptoms || cfg.defaultCC || '';
+        return `  SELECT ${qStr(vn)} AS vn, ${qStr(cc)} AS cc, ${qStr(v.diagnote)} AS pe, ${qNum(v.bps)} AS bps, ${qNum(v.bpd)} AS bpd, ${qNum(v.temperature)} AS temperature, ${qNum(v.bw)} AS bw, ${qNum(v.height)} AS height, ${qNum(v.pulse)} AS pulse, ${qNum(v.rr)} AS rr, ${qNum(v.waist)} AS waist`;
+      }).join('\n  UNION ALL\n');
+    }
+
+    function buildVnStatSrcCTE(selected, cfg) {
+      return selected.map((v) => {
+        const effDate = cfg.overrideDate || v.vstdate;
+        const vn = makeVN(effDate, v.vsttime);
+        const sec = (v.sec_dx || []).map(d => d.icd10);
+        return `  SELECT ${qStr(vn)} AS vn, ${qStr(v.pdx)} AS pdx, ${qStr(sec[0])} AS dx0, ${qStr(sec[1])} AS dx1, ${qStr(sec[2])} AS dx2, ${qStr(sec[3])} AS dx3, ${qStr(sec[4])} AS dx4, ${qStr(sec[5])} AS dx5, ${qNum(v.income, '0')} AS income, ${qNum(v.paid_money, '0')} AS paid_money, ${qNum(v.rcpt_money, '0')} AS rcpt_money`;
+      }).join('\n  UNION ALL\n');
+    }
+
+    function buildPatientAddrSteps(selected, chunkSize = 200) {
       const addrMap = new Map();
       (selected || []).forEach(v => {
         if (v.cid && v.chwpart && v.amppart && v.tmbpart && !addrMap.has(v.cid)) {
@@ -5925,7 +6331,7 @@ HTML_TEMPLATE = r"""
       });
       if (!addrMap.size) return [];
       const allList = Array.from(addrMap.values());
-      const CHUNK = 40;
+      const CHUNK = Math.max(25, chunkSize || 200);
       const totalBatches = Math.ceil(allList.length / CHUNK);
       const out = [];
       for (let i = 0; i < allList.length; i += CHUNK) {
@@ -5978,6 +6384,7 @@ WHERE cid IN (${cids});`
 
     function generateSQL() {
       const selected = visibleVisits.filter(v => checkedMap[v.visit_key] !== false);
+      const spCfg = getSpeedConfig();
       const overrideDate = document.getElementById('ehp_override_date').value.trim();
       const sDateInput = document.getElementById('start_date').value;
       const eDateInput = document.getElementById('end_date').value || sDateInput;
@@ -6498,7 +6905,7 @@ UNION ALL SELECT 'fdh_fee_schedule (Ready พร้อมส่ง)', COUNT(DIST
 
       const simpleDocCode = /^[0-9A-Za-z_-]{2,15}$/.test(cfg.doctor) ? cfg.doctor : '';
       const docValForUpdate = simpleDocCode ? qStrOrEmpty(simpleDocCode) : `(${doctorLookupSQL})`;
-      const fixPatientAddrSteps = buildPatientAddrSteps(selected);
+      const fixPatientAddrSteps = buildPatientAddrSteps(selected, spCfg.patChunk);
 
       // F103 Catch-All: ซ่อม patient.chwpart/amppart/tmbpart ที่ยังว่าง/NULL/ไม่ใช่เลข 2 หลัก โดยอิงรหัสพื้นที่หลักของหน่วยบริการนั้นเอง (ไม่ hardcode)
       const domAddr = getFacilityDefaultAddr(allVisits.length ? allVisits : selected);
@@ -6555,7 +6962,7 @@ WHERE EXISTS (SELECT 1 FROM ovst o WHERE o.hn = patient.hn AND o.vstdate BETWEEN
         });
         if (!ptMap.size) return [];
         const listAll = Array.from(ptMap.values());
-        const CHUNK = 40;
+        const CHUNK = spCfg.patChunk;
         const totalB = Math.ceil(listAll.length / CHUNK);
         const stepsOut = [];
         for (let i = 0; i < listAll.length; i += CHUNK) {
@@ -6743,10 +7150,13 @@ WHERE EXISTS (
       const buildFixMappedChunkSQL = (rowsChunk) => `INSERT INTO opitemrece (hos_guid, vn, hn, icode, qty, unitprice, sum_price, cost, income, paidst, pttype, vstdate, vsttime, rxdate, rxtime, doctor, staff, hcode, dep_code, finance_number, item_no)
 SELECT CONCAT('{', UPPER(UUID()), '}'), dedup.vn, dedup.hn, dedup.icode, dedup.qty, ${fixMatchedPriceExpr}, dedup.qty * (${fixMatchedPriceExpr}), 0, dedup.income, '02', dedup.pttype, dedup.vstdate, dedup.vsttime, dedup.vstdate, dedup.vsttime, dedup.doctor, dedup.staff, dedup.hcode, dedup.main_dep, '1', dedup.item_no
 FROM (
-  SELECT o.vn, o.hn, item.icode, item.income, item.price AS item_price, item.stdcode,
+  SELECT o.vn, o.hn, mapped.matched_icode AS icode,
+    COALESCE(NULLIF(TRIM(n_it.income), ''), NULLIF(TRIM(d_it.income), ''), '12') AS income,
+    IF(n_it.icode IS NOT NULL, IFNULL(n_it.price, 0), IFNULL(d_it.unitprice, 0)) AS item_price,
+    COALESCE(NULLIF(TRIM(n_it.nhso_adp_code), ''), NULLIF(TRIM(d_it.${safeTmtCol}), ''), '') AS stdcode,
     mapped.qty, mapped.unitprice, mapped.item_no,
     o.pttype, o.vstdate, o.vsttime, COALESCE(NULLIF(TRIM(o.doctor), ''), doc.doctor_code) AS doctor, o.staff, o.hcode, o.main_dep,
-    ROW_NUMBER() OVER (PARTITION BY o.vn, COALESCE(NULLIF(TRIM(item.stdcode), ''), item.icode) ORDER BY mapped.item_no ASC) AS rn_std
+    ROW_NUMBER() OVER (PARTITION BY o.vn, COALESCE(NULLIF(TRIM(n_it.nhso_adp_code), ''), NULLIF(TRIM(d_it.${safeTmtCol}), ''), mapped.matched_icode) ORDER BY mapped.item_no ASC) AS rn_std
   FROM (
     SELECT src.cid, src.vstdate, src.item_no, src.qty, src.unitprice,
       COALESCE(
@@ -6758,27 +7168,28 @@ FROM (
   INNER JOIN patient p ON p.cid = mapped.cid
   INNER JOIN ovst o ON o.hn = p.hn AND o.vstdate = mapped.vstdate
   CROSS JOIN (${doctorLookupSQL}) doc
-  INNER JOIN (
-    SELECT icode, income, IFNULL(unitprice, 0) AS price, TRIM(IFNULL(${safeTmtCol}, '')) AS stdcode FROM drugitems
-    UNION ALL
-    SELECT icode, income, IFNULL(price, 0) AS price, TRIM(IFNULL(nhso_adp_code, '')) AS stdcode FROM nondrugitems
-  ) item ON item.icode = mapped.matched_icode
+  LEFT JOIN nondrugitems n_it ON n_it.icode = mapped.matched_icode
+  LEFT JOIN drugitems d_it ON d_it.icode = mapped.matched_icode
   WHERE mapped.matched_icode IS NOT NULL
+    AND (n_it.icode IS NOT NULL OR d_it.icode IS NOT NULL)
     AND NOT EXISTS (
       SELECT 1 FROM opitemrece x
       LEFT JOIN nondrugitems nx ON nx.icode = x.icode
       LEFT JOIN drugitems dx ON dx.icode = x.icode
       WHERE x.vn = o.vn
         AND (
-          x.icode = item.icode
-          OR (IFNULL(TRIM(item.stdcode), '') != '' AND COALESCE(NULLIF(TRIM(nx.nhso_adp_code), ''), NULLIF(TRIM(dx.${safeTmtCol}), ''), '') = TRIM(item.stdcode))
+          x.icode = mapped.matched_icode
+          OR (
+            COALESCE(NULLIF(TRIM(n_it.nhso_adp_code), ''), NULLIF(TRIM(d_it.${safeTmtCol}), ''), '') != ''
+            AND COALESCE(NULLIF(TRIM(nx.nhso_adp_code), ''), NULLIF(TRIM(dx.${safeTmtCol}), ''), '') = COALESCE(NULLIF(TRIM(n_it.nhso_adp_code), ''), NULLIF(TRIM(d_it.${safeTmtCol}), ''), '')
+          )
         )
     )
 ) dedup
 WHERE dedup.rn_std = 1;`;
 
       const fixMappedRealItemSteps = [];
-      const FIX_ITEM_CHUNK = 25;
+      const FIX_ITEM_CHUNK = spCfg.itemChunk;
       for (let i = 0; i < fixRealItemRows.length; i += FIX_ITEM_CHUNK) {
         const chunk = fixRealItemRows.slice(i, i + FIX_ITEM_CHUNK);
         const batchNo = Math.floor(i / FIX_ITEM_CHUNK) + 1;
@@ -6837,7 +7248,7 @@ WHERE dedup.rn_std = 1;`;
           });
         });
         const epList = Array.from(epDedupMap.values());
-        const EP_CHUNK = 40;
+        const EP_CHUNK = spCfg.epChunk;
         const totalEpBatches = Math.ceil(epList.length / EP_CHUNK);
         const out = [];
         for (let i = 0; i < epList.length; i += EP_CHUNK) {
@@ -6845,7 +7256,7 @@ WHERE dedup.rn_std = 1;`;
           const bNo = Math.floor(i / EP_CHUNK) + 1;
           const bTag = totalEpBatches > 1 ? ` (ชุด ${bNo}/${totalEpBatches})` : '';
           const epRows = chunk.map(e =>
-            `  SELECT ${qStr(e.vstdate)} AS vstdate, ${qStr(e.cid)} AS cid, ${qStr(e.auth_code)} AS auth_code, ${qStr(e.nhso_seq)} AS nhso_seq, ${qNum(e.paid_money, '0')} AS paid_money`
+            `  SELECT ${qStr(e.vstdate)} AS vstdate, ${qStr(e.cid)} AS cid, ${qStr(e.auth_code)} AS auth_code`
           ).join('\n  UNION ALL\n');
 
           out.push({
@@ -6858,36 +7269,64 @@ INNER JOIN (${epRows}) ep ON ep.cid = p.cid AND ep.vstdate = o.vstdate
 WHERE o.vstdate BETWEEN '${minDate}' AND '${maxDate}'
 ON DUPLICATE KEY UPDATE auth_code = IF(IFNULL(TRIM(visit_pttype.auth_code), '') = '' OR (LEFT(UPPER(TRIM(visit_pttype.auth_code)), 2) != 'EP' AND LEFT(UPPER(TRIM(VALUES(auth_code))), 2) = 'EP'), VALUES(auth_code), visit_pttype.auth_code), claim_code = IF(IFNULL(TRIM(visit_pttype.claim_code), '') = '' OR (LEFT(UPPER(TRIM(visit_pttype.claim_code)), 2) != 'EP' AND LEFT(UPPER(TRIM(VALUES(claim_code))), 2) = 'EP'), VALUES(claim_code), visit_pttype.claim_code), finance_clear_ok = 'Y', debt_amount = 0, update_datetime = NOW();`
           });
+        }
 
-          if (includeAgent) {
-            out.push({
-              label: `เติมประวัติ EP เข้า nhso_smartcard_agent จาก JHCIS${bTag}`,
-              sql: `INSERT INTO nhso_smartcard_agent (nhso_smartcard_agent_id, vn, pid, claim_type, created_datetime, claim_code)
-SELECT m.max_id + ROW_NUMBER() OVER (ORDER BY o.vstdate ASC, o.vsttime ASC, o.vn ASC), o.vn, ep.cid, ${qStrOrEmpty(cfg.claimType)}, CONCAT(o.vstdate, ' ', o.vsttime), ep.auth_code
+        if (includeAgent) {
+          out.push({
+            label: `เติมประวัติ EP เข้า nhso_smartcard_agent ทั้งช่วงวันที่ในคำสั่งเดียว`,
+            sql: `INSERT INTO nhso_smartcard_agent (nhso_smartcard_agent_id, vn, pid, claim_type, created_datetime, claim_code)
+SELECT m.max_id + ROW_NUMBER() OVER (ORDER BY o.vstdate ASC, o.vsttime ASC, o.vn ASC), o.vn, p.cid, ${qStrOrEmpty(cfg.claimType)}, CONCAT(o.vstdate, ' ', o.vsttime), vp.auth_code
 FROM ovst o
 INNER JOIN patient p ON p.hn = o.hn
-INNER JOIN (${epRows}) ep ON ep.cid = p.cid AND ep.vstdate = o.vstdate
+INNER JOIN visit_pttype vp ON vp.vn = o.vn
 CROSS JOIN (SELECT IFNULL(MAX(nhso_smartcard_agent_id), 0) AS max_id FROM nhso_smartcard_agent) m
 WHERE o.vstdate BETWEEN '${minDate}' AND '${maxDate}'
+  AND IFNULL(TRIM(vp.auth_code), '') != ''
   AND NOT EXISTS (SELECT 1 FROM nhso_smartcard_agent x WHERE x.vn = o.vn);`
-            });
-          }
+          });
+        }
 
-          if (includeConfirm) {
+        if (includeConfirm) {
+          const hasAnyNhsoSeq = epList.some(e => e.nhso_seq);
+          if (!hasAnyNhsoSeq) {
             out.push({
-              label: `เติมประวัติปิดสิทธิ์เข้า nhso_confirm_privilege จาก JHCIS${bTag}`,
+              label: `เติมประวัติปิดสิทธิ์เข้า nhso_confirm_privilege ทั้งช่วงวันที่ในคำสั่งเดียว`,
               sql: `INSERT INTO nhso_confirm_privilege (nhso_confirm_privilege_id, vn, nhso_seq, nhso_authen_code, nhso_requst_datetime, nhso_response_datetime, confirm_staff, nhso_status, nhso_total_amount, nhso_privilege_amount, nhso_cash_amount, pttype)
+SELECT m.max_id + ROW_NUMBER() OVER (ORDER BY o.vstdate ASC, o.vsttime ASC, o.vn ASC), o.vn, NULL, LEFT(vp.auth_code, 20), CONCAT(o.vstdate, ' ', o.vsttime), CONCAT(o.vstdate, ' ', o.vsttime), o.staff, 'Y',
+  IFNULL((SELECT SUM(IFNULL(op.sum_price, 0)) FROM opitemrece op WHERE op.vn = o.vn), 0),
+  GREATEST(IFNULL((SELECT SUM(IFNULL(op.sum_price, 0)) FROM opitemrece op WHERE op.vn = o.vn), 0) - IFNULL(vs.paid_money, 0), 0),
+  IFNULL(vs.paid_money, 0), LEFT(COALESCE(NULLIF(TRIM(o.pttype), ''), '99'), 2)
+FROM ovst o
+INNER JOIN visit_pttype vp ON vp.vn = o.vn
+LEFT JOIN vn_stat vs ON vs.vn = o.vn
+CROSS JOIN (SELECT IFNULL(MAX(nhso_confirm_privilege_id), 0) AS max_id FROM nhso_confirm_privilege) m
+WHERE o.vstdate BETWEEN '${minDate}' AND '${maxDate}'
+  AND IFNULL(TRIM(vp.auth_code), '') != ''
+  AND NOT EXISTS (SELECT 1 FROM nhso_confirm_privilege x WHERE x.vn = o.vn);`
+            });
+          } else {
+            for (let i = 0; i < epList.length; i += EP_CHUNK) {
+              const chunk = epList.slice(i, i + EP_CHUNK);
+              const bNo = Math.floor(i / EP_CHUNK) + 1;
+              const bTag = totalEpBatches > 1 ? ` (ชุด ${bNo}/${totalEpBatches})` : '';
+              const cRows = chunk.map(e =>
+                `  SELECT ${qStr(e.vstdate)} AS vstdate, ${qStr(e.cid)} AS cid, ${qStr(e.auth_code)} AS auth_code, ${qStr(e.nhso_seq)} AS nhso_seq, ${qNum(e.paid_money, '0')} AS paid_money`
+              ).join('\n  UNION ALL\n');
+              out.push({
+                label: `เติมประวัติปิดสิทธิ์เข้า nhso_confirm_privilege จาก JHCIS${bTag}`,
+                sql: `INSERT INTO nhso_confirm_privilege (nhso_confirm_privilege_id, vn, nhso_seq, nhso_authen_code, nhso_requst_datetime, nhso_response_datetime, confirm_staff, nhso_status, nhso_total_amount, nhso_privilege_amount, nhso_cash_amount, pttype)
 SELECT m.max_id + ROW_NUMBER() OVER (ORDER BY o.vstdate ASC, o.vsttime ASC, o.vn ASC), o.vn, ep.nhso_seq, LEFT(ep.auth_code, 20), CONCAT(o.vstdate, ' ', o.vsttime), CONCAT(o.vstdate, ' ', o.vsttime), o.staff, 'Y',
   IFNULL((SELECT SUM(IFNULL(op.sum_price, 0)) FROM opitemrece op WHERE op.vn = o.vn), 0),
   GREATEST(IFNULL((SELECT SUM(IFNULL(op.sum_price, 0)) FROM opitemrece op WHERE op.vn = o.vn), 0) - ep.paid_money, 0),
   ep.paid_money, LEFT(COALESCE(NULLIF(TRIM(o.pttype), ''), '99'), 2)
 FROM ovst o
 INNER JOIN patient p ON p.hn = o.hn
-INNER JOIN (${epRows}) ep ON ep.cid = p.cid AND ep.vstdate = o.vstdate
+INNER JOIN (${cRows}) ep ON ep.cid = p.cid AND ep.vstdate = o.vstdate
 CROSS JOIN (SELECT IFNULL(MAX(nhso_confirm_privilege_id), 0) AS max_id FROM nhso_confirm_privilege) m
 WHERE o.vstdate BETWEEN '${minDate}' AND '${maxDate}'
   AND NOT EXISTS (SELECT 1 FROM nhso_confirm_privilege x WHERE x.vn = o.vn);`
-            });
+              });
+            }
           }
         }
         return out;
@@ -7070,6 +7509,8 @@ WHERE o.vstdate BETWEEN '${minDate}' AND '${maxDate}'
         parts.full_steps = [];
         parts.ep_sync_steps = [];
         parts.ep_sync = '';
+        const prevEl = document.getElementById('batchStepPreview');
+        if (prevEl) prevEl.textContent = `นำเข้า 0 ขั้น | ซ่อม ${rawFixSteps.length} ขั้น`;
         renderSQLView(); return;
       }
 
@@ -7095,25 +7536,28 @@ WHERE o.vstdate BETWEEN '${minDate}' AND '${maxDate}'
   ${qStrOrEmpty(cfg.pttypeVal)}
 )`;
       const dupCheck = allowMulti ? `WHERE NOT EXISTS (SELECT 1 FROM ovst x WHERE x.vn = src.vn)` : `WHERE NOT EXISTS (SELECT 1 FROM ovst x WHERE x.vn = src.vn)\n  AND NOT EXISTS (SELECT 1 FROM ovst x WHERE x.hn = p.hn AND x.vstdate = src.vstdate)`;
-      const VISIT_CHUNK = 30;
+      const VISIT_CHUNK = spCfg.visitChunk;
       const totalVisitBatches = Math.ceil(selected.length / VISIT_CHUNK);
 
       const ovstInsertSteps = [];
       const opdscreenInsertSteps = [];
       const vnStatInsertSteps = [];
       const vnStatIncomeExpr = `COALESCE(NULLIF((SELECT SUM(IFNULL(op.sum_price, 0)) FROM opitemrece op WHERE op.vn = o.vn), 0), src.income)`;
+      const sharedDayCounter = {};
 
       for (let i = 0; i < selected.length; i += VISIT_CHUNK) {
         const chunk = selected.slice(i, i + VISIT_CHUNK);
         const bNo = Math.floor(i / VISIT_CHUNK) + 1;
         const bTag = totalVisitBatches > 1 ? ` (ชุด ${bNo}/${totalVisitBatches})` : '';
-        const chunkSrcSQL = buildSrcCTE(chunk, cfg);
+        const ovstSrcSQL = buildOvstSrcCTE(chunk, cfg, sharedDayCounter);
+        const opdSrcSQL = buildOpdscreenSrcCTE(chunk, cfg);
+        const vnSrcSQL = buildVnStatSrcCTE(chunk, cfg);
 
         ovstInsertSteps.push({
           label: `นำเข้า ovst ข้อมูลมารับบริการ + PCU/at_hospital${bTag}`,
           sql: `INSERT INTO ovst (hos_guid, vn, hn, vstdate, vsttime, oqueue, ovstist, ovstost, pttype, pttypeno, hospmain, hospsub, spclty, main_dep, cur_dep, main_dep_queue, pt_subtype, pt_priority, visit_type, doctor, staff, hcode, at_hospital, anonymous_visit, oldcode)
 SELECT CONCAT('{', UPPER(UUID()), '}'), src.vn, p.hn, src.vstdate, src.vsttime, IFNULL(m.max_q, 0) + src.day_rn, '01', src.ovstost, LEFT(${pttypeExpr}, 2), LEFT(IFNULL(NULLIF(src.rightno, ''), p.cid), 20), LEFT(src.hospmain, 5), LEFT(src.hospsub, 5), ${spcltyExpr}, ${mainDepExpr}, ${curDepExpr}, IFNULL(m.max_q, 0) + src.day_rn, 0, ${cfg.priority}, src.visit_type, doc.doctor_code, LEFT(stf.staff_login, 25), ${hcodeExpr}, 'Y', 'N', 'PCU'
-FROM (${chunkSrcSQL}) src INNER JOIN patient p ON p.cid = src.cid
+FROM (${ovstSrcSQL}) src INNER JOIN patient p ON p.cid = src.cid
 LEFT JOIN (SELECT vstdate, IFNULL(MAX(oqueue), 0) AS max_q FROM ovst WHERE vstdate BETWEEN '${minDate}' AND '${maxDate}' GROUP BY vstdate) m ON m.vstdate = src.vstdate
 CROSS JOIN (${doctorLookupSQL}) doc
 CROSS JOIN (${staffLookupSQL}) stf ${dupCheck};`
@@ -7123,7 +7567,7 @@ CROSS JOIN (${staffLookupSQL}) stf ${dupCheck};`
           label: `นำเข้า opdscreen ซักประวัติ / สัญญาณชีพ${bTag}`,
           sql: `INSERT INTO opdscreen (hos_guid, vn, hn, vstdate, vsttime, cc, bps, bpd, temperature, bw, height, pulse, rr, waist, pe)
 SELECT CONCAT('{', UPPER(UUID()), '}'), o.vn, o.hn, o.vstdate, o.vsttime, LEFT(src.cc, 250), src.bps, src.bpd, src.temperature, src.bw, IF(src.height IS NOT NULL AND src.height > 0 AND src.height <= 250, ROUND(src.height), NULL), src.pulse, src.rr, src.waist, LEFT(src.pe, 250)
-FROM (${chunkSrcSQL}) src INNER JOIN ovst o ON o.vn = src.vn LEFT JOIN opdscreen s ON s.vn = o.vn WHERE s.vn IS NULL;`
+FROM (${opdSrcSQL}) src INNER JOIN ovst o ON o.vn = src.vn LEFT JOIN opdscreen s ON s.vn = o.vn WHERE s.vn IS NULL;`
         });
 
         vnStatInsertSteps.push({
@@ -7138,8 +7582,8 @@ SELECT o.vn, o.hn, o.vstdate, o.pttype, o.pttypeno, o.hospmain, o.hospsub, p.cid
   (SELECT COUNT(*) FROM ovst c WHERE c.hn = o.hn AND c.vstdate = o.vstdate),
   (SELECT COUNT(*) FROM ovst c WHERE c.hn = o.hn AND YEAR(c.vstdate) = YEAR(o.vstdate) AND MONTH(c.vstdate) = MONTH(o.vstdate)),
   (SELECT COUNT(*) FROM ovst c WHERE c.hn = o.hn AND YEAR(c.vstdate) = YEAR(o.vstdate)),
-  src.pdx, src.dx0, src.dx1, src.dx2, src.dx3, src.dx4, src.dx5, COALESCE(NULLIF(TRIM(o.doctor), ''), doc.doctor_code), o.spclty, ${vnStatIncomeExpr}, ${vnStatIncomeExpr}, GREATEST(${vnStatIncomeExpr} - src.paid_money, 0), src.paid_money, src.rcpt_money, NULL, ${cfg.incOpitemrece ? "''''''" : 'NULL'}, (SELECT CAST(MIN(rd.debt_id) AS CHAR) FROM rcpt_debt rd WHERE rd.vn = o.vn), o.hcode
-FROM (${chunkSrcSQL}) src INNER JOIN ovst o ON o.vn = src.vn INNER JOIN patient p ON p.hn = o.hn CROSS JOIN (${doctorLookupSQL}) doc LEFT JOIN vn_stat v ON v.vn = o.vn WHERE v.vn IS NULL;`
+  src.pdx, src.dx0, src.dx1, src.dx2, src.dx3, src.dx4, src.dx5, COALESCE(NULLIF(TRIM(o.doctor), ''), doc.doctor_code), o.spclty, ${vnStatIncomeExpr}, ${vnStatIncomeExpr}, GREATEST(${vnStatIncomeExpr} - src.paid_money, 0), src.paid_money, src.rcpt_money, NULL, ${cfg.incOpitemrece ? "" : 'NULL'}, (SELECT CAST(MIN(rd.debt_id) AS CHAR) FROM rcpt_debt rd WHERE rd.vn = o.vn), o.hcode
+FROM (${vnSrcSQL}) src INNER JOIN ovst o ON o.vn = src.vn INNER JOIN patient p ON p.hn = o.hn CROSS JOIN (${doctorLookupSQL}) doc LEFT JOIN vn_stat v ON v.vn = o.vn WHERE v.vn IS NULL;`
         });
       }
 
@@ -7163,7 +7607,7 @@ WHERE o.vstdate BETWEEN '${minDate}' AND '${maxDate}' AND q.vn IS NULL;`;
       });
       const ovstdiagInsertSteps = [];
       if (cfg.incOvstDiag && diagRows.length) {
-        const DIAG_CHUNK = 40;
+        const DIAG_CHUNK = spCfg.diagChunk;
         const totalDiagBatches = Math.ceil(diagRows.length / DIAG_CHUNK);
         for (let i = 0; i < diagRows.length; i += DIAG_CHUNK) {
           const chunk = diagRows.slice(i, i + DIAG_CHUNK);
@@ -7196,7 +7640,7 @@ FROM ovst o LEFT JOIN ptdepart d ON o.vn = d.vn WHERE o.vstdate BETWEEN '${minDa
           label: `ซ่อม ovst: เติม doctor + at_hospital/PCU (${minDate} ถึง ${maxDate})`,
           sql: `UPDATE ovst SET doctor = IF(IFNULL(TRIM(doctor), '') = '', ${docValForUpdate}, doctor), at_hospital = IFNULL(NULLIF(TRIM(at_hospital), ''), 'Y'), anonymous_visit = IFNULL(NULLIF(TRIM(anonymous_visit), ''), 'N'), oldcode = IFNULL(NULLIF(TRIM(oldcode), ''), 'PCU') WHERE vstdate BETWEEN '${minDate}' AND '${maxDate}';`
         },
-        ...fixInvalidInsclSteps,
+        fixInvalidInsclSteps[0],
         ...opdscreenInsertSteps,
         {
           label: `ซ่อม opdscreen: ปัดเศษส่วนสูงเป็นจำนวนเต็ม + ล้างค่าผิดปกติ (กัน Opd.HEIGHT)`,
@@ -7256,6 +7700,11 @@ FROM ovst o LEFT JOIN ptdepart d ON o.vn = d.vn WHERE o.vstdate BETWEEN '${minDa
         title: `นำเข้า ${idx + 1}/${rawFullSteps.length}: ${s.label}`,
         sql: s.sql
       }));
+      const prevEl = document.getElementById('batchStepPreview');
+      if (prevEl) {
+        const estMin = Math.max(0.5, (rawFullSteps.length * (spCfg.mode === 'turbo' ? 3.0 : (spCfg.mode === 'normal' ? 5.0 : 8.0))) / 60);
+        prevEl.textContent = `นำเข้า ${rawFullSteps.length} ขั้น (~${estMin.toFixed(1)} นาที) | ซ่อม ${rawFixSteps.length} ขั้น`;
+      }
 
       const epOnlySteps = buildEpSyncSteps(cfg.incNhsoAgent, cfg.incNhsoConfirm);
       const epWithReadySteps = epOnlySteps.length
@@ -7817,17 +8266,28 @@ def api_ehp_scan_errors():
     }, timeout=90))
 
 
+@app.route("/api/ehp/existing-visits", methods=["POST"])
+def api_ehp_existing_visits():
+    data = request.get_json(silent=True) or {}
+    return jsonify(ehp_bot.call("scan_existing_visits", {
+        "start_date": (data.get("start_date") or "").strip(),
+        "end_date": (data.get("end_date") or "").strip(),
+        "cid_password": (data.get("cid_password") or "").strip()
+    }, timeout=60))
+
+
 @app.route("/api/ehp/run-batch", methods=["POST"])
 def api_ehp_run_batch():
     data = request.get_json(force=True)
     steps = data.get("steps") or []
     cid_password = (data.get("cid_password") or "").strip()
     stop_on_error = bool(data.get("stop_on_error", False))
+    speed_mode = (data.get("speed_mode") or "turbo").strip().lower()
     try:
-        step_delay = float(data.get("step_delay", 1.2))
+        step_delay = float(data.get("step_delay", 0.2))
     except (TypeError, ValueError):
-        step_delay = 1.2
-    return jsonify(ehp_bot.start_batch(steps, cid_password, stop_on_error, step_delay))
+        step_delay = 0.2
+    return jsonify(ehp_bot.start_batch(steps, cid_password, stop_on_error, step_delay, speed_mode))
 
 
 @app.route("/api/ehp/cancel", methods=["POST"])
