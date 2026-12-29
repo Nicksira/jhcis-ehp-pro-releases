@@ -71,7 +71,7 @@ LINE_QR_SRC = _load_qr_data_uri()
 app = Flask(__name__)
 
 # ================= ตั้งค่า License Server & ไฟล์ระบบ =================
-APP_VERSION = "2.18.1"
+APP_VERSION = "2.18.2"
 APP_NAME = "JHCIS -> EHP Cloud Pro"
 LICENSE_SERVER_URL = os.environ.get(
     "EHP_LICENSE_SERVER",
@@ -1105,7 +1105,8 @@ class AutoUpdater:
 
     @staticmethod
     def _windows_detached_flags() -> int:
-        return CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+        # ห้ามรวม DETACHED_PROCESS กับ CREATE_NO_WINDOW บน Windows (จะติด WinError 87)
+        return CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
 
     @staticmethod
     def _get_wait_pids() -> list:
@@ -1138,16 +1139,22 @@ class AutoUpdater:
         bak = cur_exe + ".bak"
         shutil.copy2(new_exe_path, staged)
 
-        bat_path = os.path.join(tempfile.gettempdir(), f"jhcis_ehp_swap_{os.getpid()}.bat")
+        tmp_dir = tempfile.gettempdir()
+        bat_path = os.path.join(tmp_dir, f"jhcis_ehp_swap_{os.getpid()}.bat")
+        log_path = os.path.join(tmp_dir, "jhcis_ehp_updater.log")
         wait_pids = self._get_wait_pids()
         wait_blocks = []
         for idx_p, wpid in enumerate(wait_pids):
             wait_blocks.append(
+                f"set /a wtry_{idx_p}=0\r\n"
                 f":waitloop_{idx_p}\r\n"
-                f'tasklist /FI "PID eq {wpid}" 2>nul | find "{wpid}" >nul\r\n'
+                f"set /a wtry_{idx_p}+=1\r\n"
+                f'tasklist /FI "PID eq {wpid}" /FO CSV /NH 2>nul | findstr /C:",\\"{wpid}\\"," >nul\r\n'
                 "if not errorlevel 1 (\r\n"
-                "  ping 127.0.0.1 -n 2 >nul\r\n"
-                f"  goto waitloop_{idx_p}\r\n"
+                f"  if %wtry_{idx_p}% LSS 20 (\r\n"
+                "    ping 127.0.0.1 -n 2 >nul\r\n"
+                f"    goto waitloop_{idx_p}\r\n"
+                "  )\r\n"
                 ")\r\n"
             )
 
@@ -1155,6 +1162,7 @@ class AutoUpdater:
             "@echo off\r\n"
             "setlocal\r\n"
             + self._bat_pyi_env_reset_lines(ACTIVE_SERVER_PORT)
+            + f'echo [%DATE% %TIME%] Start swap pids={wait_pids} port={ACTIVE_SERVER_PORT} > "{log_path}"\r\n'
             + "".join(wait_blocks)
             + "ping 127.0.0.1 -n 2 >nul\r\n"
             + "set /a tries=0\r\n"
@@ -1168,8 +1176,18 @@ class AutoUpdater:
             + "    goto swaploop\r\n"
             + "  )\r\n"
             + ")\r\n"
+            + "set /a tries2=0\r\n"
+            + ":stage_move\r\n"
+            + "set /a tries2+=1\r\n"
             + f'move /Y "{staged}" "{cur_exe}" >nul 2>&1\r\n'
-            + f'if not exist "{cur_exe}" move /Y "{bak}" "{cur_exe}" >nul 2>&1\r\n'
+            + f'if not exist "{cur_exe}" (\r\n'
+            + "  if %tries2% LSS 10 (\r\n"
+            + "    ping 127.0.0.1 -n 2 >nul\r\n"
+            + "    goto stage_move\r\n"
+            + "  )\r\n"
+            + f'  move /Y "{bak}" "{cur_exe}" >nul 2>&1\r\n'
+            + ")\r\n"
+            + f'echo [%DATE% %TIME%] Launching "{cur_exe}" >> "{log_path}"\r\n'
             + "ping 127.0.0.1 -n 2 >nul\r\n"
             + f'start "" /D "{exe_dir}" "{cur_exe}"\r\n'
             + 'del "%~f0" >nul 2>&1\r\n'
@@ -1179,7 +1197,7 @@ class AutoUpdater:
         subprocess.Popen(
             ["cmd.exe", "/C", bat_path],
             env=self._clean_relaunch_env(ACTIVE_SERVER_PORT),
-            cwd=tempfile.gettempdir(),
+            cwd=tmp_dir,
             close_fds=True,
             creationflags=self._windows_detached_flags()
         )
@@ -1242,11 +1260,15 @@ class AutoUpdater:
             wait_blocks = []
             for idx_p, wpid in enumerate(wait_pids):
                 wait_blocks.append(
+                    f"set /a wtry_{idx_p}=0\r\n"
                     f":waitloop_{idx_p}\r\n"
-                    f'tasklist /FI "PID eq {wpid}" 2>nul | find "{wpid}" >nul\r\n'
+                    f"set /a wtry_{idx_p}+=1\r\n"
+                    f'tasklist /FI "PID eq {wpid}" /FO CSV /NH 2>nul | findstr /C:",\\"{wpid}\\"," >nul\r\n'
                     "if not errorlevel 1 (\r\n"
-                    "  ping 127.0.0.1 -n 2 >nul\r\n"
-                    f"  goto waitloop_{idx_p}\r\n"
+                    f"  if %wtry_{idx_p}% LSS 20 (\r\n"
+                    "    ping 127.0.0.1 -n 2 >nul\r\n"
+                    f"    goto waitloop_{idx_p}\r\n"
+                    "  )\r\n"
                     ")\r\n"
                 )
             relaunch = (
@@ -8148,9 +8170,15 @@ FROM ovst o LEFT JOIN ptdepart d ON o.vn = d.vn WHERE o.vstdate BETWEEN '${minDa
               } catch (_) {
                 sawDisconnect = true;
               }
-              if (waitTicks >= 30) {
+              if (waitTicks >= 15) {
                 clearInterval(reloadLoop);
-                document.getElementById('updProgressMsg').textContent = 'อัปเดตไฟล์เรียบร้อยแล้ว — หากหน้าเว็บยังไม่รีโหลด กรุณารีเฟรชหน้า (F5) หรือดับเบิลคลิกเปิดโปรแกรมใหม่';
+                document.getElementById('updProgressMsg').textContent = 'อัปเดตไฟล์เรียบร้อยแล้ว — กด F5 เพื่อรีโหลดหน้านี้ หรือดับเบิลคลิกเปิดโปรแกรมใหม่ได้เลย';
+                const btnAuto = document.getElementById('btnStartAutoUpdate');
+                if (btnAuto) {
+                  btnAuto.disabled = false;
+                  btnAuto.textContent = 'รีเฟรชเข้าเวอร์ชันใหม่';
+                  btnAuto.onclick = () => location.reload();
+                }
               }
             }, 1500);
           }, 2500);
