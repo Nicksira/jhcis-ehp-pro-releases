@@ -71,7 +71,7 @@ LINE_QR_SRC = _load_qr_data_uri()
 app = Flask(__name__)
 
 # ================= ตั้งค่า License Server & ไฟล์ระบบ =================
-APP_VERSION = "2.18.3"
+APP_VERSION = "2.18.4"
 APP_NAME = "JHCIS -> EHP Cloud Pro"
 LICENSE_SERVER_URL = os.environ.get(
     "EHP_LICENSE_SERVER",
@@ -1126,6 +1126,9 @@ class AutoUpdater:
             subprocess.Popen(
                 [installer_path, "/SILENT", "/CLOSEAPPLICATIONS", "/RESTARTAPPLICATIONS"],
                 env=clean_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
                 close_fds=True,
                 creationflags=self._windows_detached_flags()
             )
@@ -1135,43 +1138,42 @@ class AutoUpdater:
     def _apply_single_exe(self, new_exe_path: str):
         cur_exe = os.path.abspath(sys.executable)
         exe_dir = os.path.dirname(cur_exe)
-        staged = cur_exe + ".new"
-        bak = cur_exe + ".bak"
-        shutil.copy2(new_exe_path, staged)
+        exe_name = os.path.basename(cur_exe)
+        pid = os.getpid()
+        staged = f"{cur_exe}.new"
+        bak = f"{cur_exe}.old_{pid}"
+
+        # ตรวจสิทธิ์เขียนไฟล์ในโฟลเดอร์โปรแกรมก่อนสลับไฟล์
+        try:
+            shutil.copy2(new_exe_path, staged)
+        except PermissionError:
+            raise RuntimeError(f"ไม่มีสิทธิ์เขียนไฟล์ในโฟลเดอร์ {exe_dir} กรุณาย้ายโปรแกรมไปไว้ที่ Desktop หรือคลิกขวา Run as Administrator")
 
         tmp_dir = tempfile.gettempdir()
-        bat_path = os.path.join(tmp_dir, f"jhcis_ehp_swap_{os.getpid()}.bat")
+        bat_path = os.path.join(tmp_dir, f"jhcis_ehp_swap_{pid}.bat")
         log_path = os.path.join(tmp_dir, "jhcis_ehp_updater.log")
         wait_pids = self._get_wait_pids()
-        wait_blocks = []
-        for idx_p, wpid in enumerate(wait_pids):
-            wait_blocks.append(
-                f"set /a wtry_{idx_p}=0\r\n"
-                f":waitloop_{idx_p}\r\n"
-                f"set /a wtry_{idx_p}+=1\r\n"
-                f'tasklist /FI "PID eq {wpid}" /FO CSV /NH 2>nul | findstr /C:",\\"{wpid}\\"," >nul\r\n'
-                "if not errorlevel 1 (\r\n"
-                f"  if %wtry_{idx_p}% LSS 20 (\r\n"
-                "    ping 127.0.0.1 -n 2 >nul\r\n"
-                f"    goto waitloop_{idx_p}\r\n"
-                "  )\r\n"
-                ")\r\n"
-            )
+        kill_pid_cmds = "".join(
+            f'taskkill /F /PID {wpid} >nul 2>&1\r\n'
+            for wpid in wait_pids
+        )
 
         bat_content = (
             "@echo off\r\n"
             "setlocal\r\n"
             + self._bat_pyi_env_reset_lines(ACTIVE_SERVER_PORT)
-            + f'echo [%DATE% %TIME%] Start swap pids={wait_pids} port={ACTIVE_SERVER_PORT} > "{log_path}"\r\n'
-            + "".join(wait_blocks)
+            + f'echo [%DATE% %TIME%] Start swap exe="{cur_exe}" pids={wait_pids} port={ACTIVE_SERVER_PORT} > "{log_path}"\r\n'
+            + "ping 127.0.0.1 -n 3 >nul\r\n"
+            + kill_pid_cmds
+            + f'taskkill /F /IM "{exe_name}" >nul 2>&1\r\n'
             + "ping 127.0.0.1 -n 2 >nul\r\n"
             + "set /a tries=0\r\n"
             + ":swaploop\r\n"
             + "set /a tries+=1\r\n"
-            + f'if exist "{bak}" del /F /Q "{bak}" >nul 2>&1\r\n'
-            + f'move /Y "{cur_exe}" "{bak}" >nul 2>&1\r\n'
+            + f'move /Y "{cur_exe}" "{bak}" >> "{log_path}" 2>&1\r\n'
             + f'if exist "{cur_exe}" (\r\n'
             + "  if %tries% LSS 15 (\r\n"
+            + f'    taskkill /F /IM "{exe_name}" >nul 2>&1\r\n'
             + "    ping 127.0.0.1 -n 2 >nul\r\n"
             + "    goto swaploop\r\n"
             + "  )\r\n"
@@ -1179,14 +1181,16 @@ class AutoUpdater:
             + "set /a tries2=0\r\n"
             + ":stage_move\r\n"
             + "set /a tries2+=1\r\n"
-            + f'move /Y "{staged}" "{cur_exe}" >nul 2>&1\r\n'
-            + f'if not exist "{cur_exe}" (\r\n'
+            + f'move /Y "{staged}" "{cur_exe}" >> "{log_path}" 2>&1\r\n'
+            + f'if exist "{staged}" (\r\n'
             + "  if %tries2% LSS 10 (\r\n"
             + "    ping 127.0.0.1 -n 2 >nul\r\n"
             + "    goto stage_move\r\n"
             + "  )\r\n"
-            + f'  move /Y "{bak}" "{cur_exe}" >nul 2>&1\r\n'
             + ")\r\n"
+            + f'if not exist "{cur_exe}" move /Y "{bak}" "{cur_exe}" >> "{log_path}" 2>&1\r\n'
+            + f'del /F /Q "{bak}" >nul 2>&1\r\n'
+            + f'del /F /Q "{cur_exe}.bak" >nul 2>&1\r\n'
             + f'echo [%DATE% %TIME%] Launching "{cur_exe}" >> "{log_path}"\r\n'
             + "ping 127.0.0.1 -n 2 >nul\r\n"
             + f'start "" /D "{exe_dir}" "{cur_exe}"\r\n'
@@ -1198,6 +1202,9 @@ class AutoUpdater:
             ["cmd.exe", "/C", bat_path],
             env=self._clean_relaunch_env(ACTIVE_SERVER_PORT),
             cwd=tmp_dir,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
             close_fds=True,
             creationflags=self._windows_detached_flags()
         )
@@ -1230,6 +1237,9 @@ class AutoUpdater:
                 ["cmd.exe", "/C", bat_path],
                 env=clean_env,
                 cwd=tempfile.gettempdir(),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
                 close_fds=True,
                 creationflags=self._windows_detached_flags()
             )
@@ -1292,6 +1302,9 @@ class AutoUpdater:
                 ["cmd.exe", "/C", bat_path],
                 env=clean_env,
                 cwd=tempfile.gettempdir(),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
                 close_fds=True,
                 creationflags=self._windows_detached_flags()
             )
@@ -9124,6 +9137,19 @@ def open_in_chrome(url: str):
 
 
 if __name__ == "__main__":
+    if getattr(sys, "frozen", False):
+        try:
+            _cur_e = os.path.abspath(sys.executable)
+            _cur_d = os.path.dirname(_cur_e)
+            _base_e = os.path.basename(_cur_e)
+            for _fn in os.listdir(_cur_d):
+                if _fn == f"{_base_e}.bak" or _fn.startswith(f"{_base_e}.old_"):
+                    try:
+                        os.remove(os.path.join(_cur_d, _fn))
+                    except Exception:
+                        pass
+        except Exception:
+            pass
     relaunch_port_raw = os.environ.get("EHP_RELAUNCH_PORT", "").strip()
     is_relaunch = os.environ.get("EHP_RELAUNCHED_UPDATE", "").strip() == "1"
     pref_port = int(relaunch_port_raw) if relaunch_port_raw.isdigit() else 5050
