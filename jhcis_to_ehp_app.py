@@ -32,6 +32,10 @@ from flask import Flask, request, jsonify, render_template_string
 import pymysql
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+DETACHED_PROCESS = getattr(subprocess, "DETACHED_PROCESS", 0)
+CREATE_NEW_PROCESS_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+ACTIVE_SERVER_PORT = 5050
+_CLIENT_RECONNECTED = False
 
 
 def _load_qr_data_uri() -> str:
@@ -67,7 +71,7 @@ LINE_QR_SRC = _load_qr_data_uri()
 app = Flask(__name__)
 
 # ================= ตั้งค่า License Server & ไฟล์ระบบ =================
-APP_VERSION = "2.18.0"
+APP_VERSION = "2.18.1"
 APP_NAME = "JHCIS -> EHP Cloud Pro"
 LICENSE_SERVER_URL = os.environ.get(
     "EHP_LICENSE_SERVER",
@@ -130,7 +134,17 @@ DEFAULT_SETTINGS = {
 }
 
 
-def find_free_port(preferred=5050):
+def find_free_port(preferred=5050, retry_preferred_sec: float = 0.0):
+    if retry_preferred_sec > 0 and preferred and preferred > 0:
+        deadline = time.time() + retry_preferred_sec
+        while time.time() < deadline:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                try:
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    s.bind(("127.0.0.1", preferred))
+                    return s.getsockname()[1]
+                except OSError:
+                    time.sleep(0.25)
     for port in (preferred, preferred + 1, preferred + 2, 0):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             try:
@@ -1050,43 +1064,129 @@ class AutoUpdater:
                 restarting=False
             )
 
+    @staticmethod
+    def _clean_relaunch_env(preserve_port: int = 0) -> dict:
+        """ล้างตัวแปร PyInstaller (_PYI_*, _MEIPASS*) ทั้งหมด เพื่อไม่ให้ .exe ตัวใหม่ติด Security validation failure"""
+        env = {}
+        drop_prefixes = ("_PYI_", "_MEIPASS", "PYINSTALLER_")
+        drop_exact = {
+            "PYTHONHOME", "PYTHONPATH", "PYTHONEXECUTABLE",
+            "TCL_LIBRARY", "TK_LIBRARY", "TIX_LIBRARY", "LD_LIBRARY_PATH"
+        }
+        for k, v in os.environ.items():
+            ku = k.upper()
+            if any(ku.startswith(p) for p in drop_prefixes) or ku in drop_exact:
+                continue
+            env[k] = v
+        if preserve_port and int(preserve_port) > 0:
+            env["EHP_RELAUNCH_PORT"] = str(int(preserve_port))
+        env["EHP_RELAUNCHED_UPDATE"] = "1"
+        return env
+
+    @staticmethod
+    def _bat_pyi_env_reset_lines(preserve_port: int = 0) -> str:
+        lines = [
+            'set "_PYI_APPLICATION_HOME_DIR="',
+            'set "_PYI_ARCHIVE_FILE="',
+            'set "_PYI_PARENT_PROCESS_LEVEL="',
+            'set "_PYI_SPLASH_IPC="',
+            'set "_PYI_MOUNTED_ARCHIVE="',
+            'set "_MEIPASS="',
+            'set "_MEIPASS2="',
+            'set "PYTHONHOME="',
+            'set "PYTHONPATH="',
+            'set "TCL_LIBRARY="',
+            'set "TK_LIBRARY="',
+            'set "EHP_RELAUNCHED_UPDATE=1"',
+        ]
+        if preserve_port and int(preserve_port) > 0:
+            lines.append(f'set "EHP_RELAUNCH_PORT={int(preserve_port)}"')
+        return "\r\n".join(lines) + "\r\n"
+
+    @staticmethod
+    def _windows_detached_flags() -> int:
+        return CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+
+    @staticmethod
+    def _get_wait_pids() -> list:
+        pids = [os.getpid()]
+        if getattr(sys, "frozen", False):
+            try:
+                ppid = os.getppid()
+                if ppid and ppid > 4 and ppid != os.getpid():
+                    pids.append(ppid)
+            except Exception:
+                pass
+        return pids
+
     def _apply_installer(self, installer_path: str):
+        clean_env = self._clean_relaunch_env(ACTIVE_SERVER_PORT)
         if "windows" in platform.system().lower():
-            subprocess.Popen([installer_path, "/SILENT", "/CLOSEAPPLICATIONS", "/RESTARTAPPLICATIONS"])
+            subprocess.Popen(
+                [installer_path, "/SILENT", "/CLOSEAPPLICATIONS", "/RESTARTAPPLICATIONS"],
+                env=clean_env,
+                close_fds=True,
+                creationflags=self._windows_detached_flags()
+            )
         else:
-            subprocess.Popen(["open", installer_path])
+            subprocess.Popen(["open", installer_path], env=clean_env, close_fds=True)
 
     def _apply_single_exe(self, new_exe_path: str):
         cur_exe = os.path.abspath(sys.executable)
+        exe_dir = os.path.dirname(cur_exe)
         staged = cur_exe + ".new"
         bak = cur_exe + ".bak"
         shutil.copy2(new_exe_path, staged)
 
         bat_path = os.path.join(tempfile.gettempdir(), f"jhcis_ehp_swap_{os.getpid()}.bat")
-        pid = os.getpid()
+        wait_pids = self._get_wait_pids()
+        wait_blocks = []
+        for idx_p, wpid in enumerate(wait_pids):
+            wait_blocks.append(
+                f":waitloop_{idx_p}\r\n"
+                f'tasklist /FI "PID eq {wpid}" 2>nul | find "{wpid}" >nul\r\n'
+                "if not errorlevel 1 (\r\n"
+                "  ping 127.0.0.1 -n 2 >nul\r\n"
+                f"  goto waitloop_{idx_p}\r\n"
+                ")\r\n"
+            )
+
         bat_content = (
             "@echo off\r\n"
             "setlocal\r\n"
-            ":waitloop\r\n"
-            f'tasklist /FI "PID eq {pid}" 2>nul | find "{pid}" >nul\r\n'
-            "if not errorlevel 1 (\r\n"
-            "  ping 127.0.0.1 -n 2 >nul\r\n"
-            "  goto waitloop\r\n"
-            ")\r\n"
-            "ping 127.0.0.1 -n 2 >nul\r\n"
-            f'if exist "{bak}" del /F /Q "{bak}" >nul 2>&1\r\n'
-            f'move /Y "{cur_exe}" "{bak}" >nul 2>&1\r\n'
-            f'move /Y "{staged}" "{cur_exe}" >nul 2>&1\r\n'
-            f'if not exist "{cur_exe}" move /Y "{bak}" "{cur_exe}" >nul 2>&1\r\n'
-            f'start "" "{cur_exe}"\r\n'
-            'del "%~f0" >nul 2>&1\r\n'
+            + self._bat_pyi_env_reset_lines(ACTIVE_SERVER_PORT)
+            + "".join(wait_blocks)
+            + "ping 127.0.0.1 -n 2 >nul\r\n"
+            + "set /a tries=0\r\n"
+            + ":swaploop\r\n"
+            + "set /a tries+=1\r\n"
+            + f'if exist "{bak}" del /F /Q "{bak}" >nul 2>&1\r\n'
+            + f'move /Y "{cur_exe}" "{bak}" >nul 2>&1\r\n'
+            + f'if exist "{cur_exe}" (\r\n'
+            + "  if %tries% LSS 15 (\r\n"
+            + "    ping 127.0.0.1 -n 2 >nul\r\n"
+            + "    goto swaploop\r\n"
+            + "  )\r\n"
+            + ")\r\n"
+            + f'move /Y "{staged}" "{cur_exe}" >nul 2>&1\r\n'
+            + f'if not exist "{cur_exe}" move /Y "{bak}" "{cur_exe}" >nul 2>&1\r\n'
+            + "ping 127.0.0.1 -n 2 >nul\r\n"
+            + f'start "" /D "{exe_dir}" "{cur_exe}"\r\n'
+            + 'del "%~f0" >nul 2>&1\r\n'
         )
         with open(bat_path, "w", encoding="mbcs" if "windows" in platform.system().lower() else "utf-8", errors="ignore") as f:
             f.write(bat_content)
-        subprocess.Popen(["cmd.exe", "/C", bat_path], creationflags=CREATE_NO_WINDOW)
+        subprocess.Popen(
+            ["cmd.exe", "/C", bat_path],
+            env=self._clean_relaunch_env(ACTIVE_SERVER_PORT),
+            cwd=tempfile.gettempdir(),
+            close_fds=True,
+            creationflags=self._windows_detached_flags()
+        )
 
     def _apply_py_script(self, new_py_path: str):
         cur_script = os.path.abspath(__file__)
+        script_dir = os.path.dirname(cur_script)
         bak_script = cur_script + ".bak"
         try:
             shutil.copy2(cur_script, bak_script)
@@ -1095,20 +1195,31 @@ class AutoUpdater:
         shutil.copy2(new_py_path, cur_script)
 
         py_exe = sys.executable
+        clean_env = self._clean_relaunch_env(ACTIVE_SERVER_PORT)
         if "windows" in platform.system().lower():
             bat_path = os.path.join(tempfile.gettempdir(), f"jhcis_ehp_py_relaunch_{os.getpid()}.bat")
             bat_content = (
                 "@echo off\r\n"
-                "ping 127.0.0.1 -n 3 >nul\r\n"
-                f'start "" "{py_exe}" "{cur_script}"\r\n'
-                'del "%~f0" >nul 2>&1\r\n'
+                "setlocal\r\n"
+                + self._bat_pyi_env_reset_lines(ACTIVE_SERVER_PORT)
+                + "ping 127.0.0.1 -n 3 >nul\r\n"
+                + f'start "" /D "{script_dir}" "{py_exe}" "{cur_script}"\r\n'
+                + 'del "%~f0" >nul 2>&1\r\n'
             )
             with open(bat_path, "w", encoding="mbcs", errors="ignore") as f:
                 f.write(bat_content)
-            subprocess.Popen(["cmd.exe", "/C", bat_path], creationflags=CREATE_NO_WINDOW)
+            subprocess.Popen(
+                ["cmd.exe", "/C", bat_path],
+                env=clean_env,
+                cwd=tempfile.gettempdir(),
+                close_fds=True,
+                creationflags=self._windows_detached_flags()
+            )
         else:
             subprocess.Popen(
                 ["/bin/sh", "-c", f'sleep 2 && "{py_exe}" "{cur_script}" &'],
+                env=clean_env,
+                close_fds=True,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
             )
 
@@ -1124,26 +1235,44 @@ class AutoUpdater:
         if len(entries) == 1 and os.path.isdir(os.path.join(extract_dir, entries[0])):
             extract_dir = os.path.join(extract_dir, entries[0])
 
+        clean_env = self._clean_relaunch_env(ACTIVE_SERVER_PORT)
         if "windows" in platform.system().lower():
-            pid = os.getpid()
-            bat_path = os.path.join(tempfile.gettempdir(), f"jhcis_ehp_zip_{pid}.bat")
-            relaunch = f'start "" "{launch_target}"' if is_frozen else f'start "" "{sys.executable}" "{launch_target}"'
+            wait_pids = self._get_wait_pids()
+            bat_path = os.path.join(tempfile.gettempdir(), f"jhcis_ehp_zip_{os.getpid()}.bat")
+            wait_blocks = []
+            for idx_p, wpid in enumerate(wait_pids):
+                wait_blocks.append(
+                    f":waitloop_{idx_p}\r\n"
+                    f'tasklist /FI "PID eq {wpid}" 2>nul | find "{wpid}" >nul\r\n'
+                    "if not errorlevel 1 (\r\n"
+                    "  ping 127.0.0.1 -n 2 >nul\r\n"
+                    f"  goto waitloop_{idx_p}\r\n"
+                    ")\r\n"
+                )
+            relaunch = (
+                f'start "" /D "{app_dir}" "{launch_target}"'
+                if is_frozen else
+                f'start "" /D "{app_dir}" "{sys.executable}" "{launch_target}"'
+            )
             bat_content = (
                 "@echo off\r\n"
-                ":waitloop\r\n"
-                f'tasklist /FI "PID eq {pid}" 2>nul | find "{pid}" >nul\r\n'
-                "if not errorlevel 1 (\r\n"
-                "  ping 127.0.0.1 -n 2 >nul\r\n"
-                "  goto waitloop\r\n"
-                ")\r\n"
-                "ping 127.0.0.1 -n 2 >nul\r\n"
-                f'xcopy /E /Y /I "{extract_dir}\*" "{app_dir}\" >nul 2>&1\r\n'
-                f"{relaunch}\r\n"
-                'del "%~f0" >nul 2>&1\r\n'
+                "setlocal\r\n"
+                + self._bat_pyi_env_reset_lines(ACTIVE_SERVER_PORT)
+                + "".join(wait_blocks)
+                + "ping 127.0.0.1 -n 2 >nul\r\n"
+                + f'xcopy /E /Y /I "{extract_dir}\\*" "{app_dir}\\" >nul 2>&1\r\n'
+                + f"{relaunch}\r\n"
+                + 'del "%~f0" >nul 2>&1\r\n'
             )
             with open(bat_path, "w", encoding="mbcs", errors="ignore") as f:
                 f.write(bat_content)
-            subprocess.Popen(["cmd.exe", "/C", bat_path], creationflags=CREATE_NO_WINDOW)
+            subprocess.Popen(
+                ["cmd.exe", "/C", bat_path],
+                env=clean_env,
+                cwd=tempfile.gettempdir(),
+                close_fds=True,
+                creationflags=self._windows_detached_flags()
+            )
         else:
             for root, dirs, files in os.walk(extract_dir):
                 rel = os.path.relpath(root, extract_dir)
@@ -1153,6 +1282,8 @@ class AutoUpdater:
                     shutil.copy2(os.path.join(root, fn), os.path.join(dst_root, fn))
             subprocess.Popen(
                 ["/bin/sh", "-c", f'sleep 2 && "{sys.executable}" "{launch_target}" &'],
+                env=clean_env,
+                close_fds=True,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
             )
 
@@ -7993,15 +8124,36 @@ FROM ovst o LEFT JOIN ptdepart d ON o.vn = d.vn WHERE o.vstdate BETWEEN '${minDa
           updatePollTimer = null;
           document.getElementById('updProgressBar').className = 'bg-emerald-500 h-2.5 rounded-full transition-all duration-300';
           document.getElementById('updProgressMsg').textContent = st.message || 'อัปเดตเสร็จแล้ว กำลังรีสตาร์ตโปรแกรมใหม่...';
+          const targetNewVer = (latestUpdateInfo && latestUpdateInfo.version) ? String(latestUpdateInfo.version) : '';
+          let sawDisconnect = false, waitTicks = 0;
           setTimeout(() => {
             document.getElementById('updProgressMsg').textContent = 'กำลังเชื่อมต่อโปรแกรมเวอร์ชันใหม่...';
             const reloadLoop = setInterval(async () => {
+              waitTicks += 1;
               try {
-                const ping = await fetch('/api/update/status');
-                if (ping.ok) { clearInterval(reloadLoop); location.reload(); }
-              } catch (_) {}
+                const ping = await fetch('/api/update/status?t=' + Date.now(), { cache: 'no-store' });
+                if (ping.ok) {
+                  const pData = await ping.json();
+                  const isNewProcess = (
+                    (targetNewVer && pData.current_version && String(pData.current_version) === targetNewVer)
+                    || (pData.state === 'idle' && !pData.restarting)
+                    || sawDisconnect
+                  );
+                  if (isNewProcess) {
+                    clearInterval(reloadLoop);
+                    location.reload();
+                    return;
+                  }
+                }
+              } catch (_) {
+                sawDisconnect = true;
+              }
+              if (waitTicks >= 30) {
+                clearInterval(reloadLoop);
+                document.getElementById('updProgressMsg').textContent = 'อัปเดตไฟล์เรียบร้อยแล้ว — หากหน้าเว็บยังไม่รีโหลด กรุณารีเฟรชหน้า (F5) หรือดับเบิลคลิกเปิดโปรแกรมใหม่';
+              }
             }, 1500);
-          }, 3000);
+          }, 2500);
         }
       } catch (_) {}
     }
@@ -8147,6 +8299,8 @@ def api_update_check():
 
 @app.route("/api/update/status", methods=["GET"])
 def api_update_status():
+    global _CLIENT_RECONNECTED
+    _CLIENT_RECONNECTED = True
     return jsonify(auto_updater.get_status())
 
 
@@ -8458,6 +8612,8 @@ def is_office_hours(visit_date_str, time_str):
 
 @app.route("/")
 def index():
+    global _CLIENT_RECONNECTED
+    _CLIENT_RECONNECTED = True
     saved_settings_json = json.dumps(load_app_settings(), ensure_ascii=False).replace("</", "<\\/")
     mid = get_machine_id()
     return render_template_string(
@@ -8840,10 +8996,20 @@ def open_in_chrome(url: str):
 
 
 if __name__ == "__main__":
-    port = find_free_port(5050)
+    relaunch_port_raw = os.environ.get("EHP_RELAUNCH_PORT", "").strip()
+    is_relaunch = os.environ.get("EHP_RELAUNCHED_UPDATE", "").strip() == "1"
+    pref_port = int(relaunch_port_raw) if relaunch_port_raw.isdigit() else 5050
+    port = find_free_port(pref_port, retry_preferred_sec=(5.0 if is_relaunch else 0.0))
+    ACTIVE_SERVER_PORT = port
     url = f"http://127.0.0.1:{port}"
     print(f"======================================================")
-    print(f" JHCIS -> EHP Cloud Pro started: {url}")
+    print(f" JHCIS -> EHP Cloud Pro v{APP_VERSION} started: {url}")
     print(f"======================================================", flush=True)
-    threading.Timer(1.0, lambda: open_in_chrome(url)).start()
+
+    def _open_browser_smart():
+        if is_relaunch and _CLIENT_RECONNECTED:
+            return
+        open_in_chrome(url)
+
+    threading.Timer(3.5 if is_relaunch else 1.0, _open_browser_smart).start()
     app.run(host="127.0.0.1", port=port, debug=False, use_reloader=False, threaded=True)
